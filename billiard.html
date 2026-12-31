@@ -20,6 +20,12 @@
   #clockRow{justify-content:center;flex-wrap:nowrap;padding:0;min-height:36px;font-variant-numeric:tabular-nums}
   #msg{text-align:center;min-height:20px;color:#f5c542}
   #stage{flex:1;min-height:0;position:relative}
+  #face{position:absolute;right:8px;top:8px;width:96px;height:96px;display:none;pointer-events:none}
+  #scanbox{position:relative;width:min(70vw,280px);aspect-ratio:1;border-radius:16px;overflow:hidden;background:#000}
+  #scanbox video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+  #scanbox i{position:absolute;left:21%;top:12%;width:58%;height:74%;border:3px solid #f5c542;border-radius:50%;box-shadow:0 0 0 999px #0007}
+  #pick{background:#1f8f4e;border-radius:10px;padding:10px 12px}
+  #toast{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);background:#000c;border-radius:20px;padding:8px 14px;white-space:nowrap;display:none;pointer-events:none}
   canvas#table{position:absolute;inset:0;width:100%;height:100%;touch-action:none;border-radius:12px}
   button{border:0;border-radius:10px;background:#2a313c;color:inherit;font:inherit;padding:10px 12px}
   @media (max-width:520px){button{padding:9px 8px;font-size:13px}.row{gap:5px}}
@@ -42,13 +48,13 @@
 </div>
 <div class="row" id="clockRow"><div id="clock"></div><button id="stop" hidden>🧾 Hisob</button></div>
 <div id="msg"></div>
-<div id="stage"><canvas id="table"></canvas></div>
+<div id="stage"><canvas id="table"></canvas><canvas id="face" width="144" height="144"></canvas><div id="toast"></div></div>
 <div class="row">
   <canvas id="spin" width="96" height="96" title="Aylantirish"></canvas>
-  <div id="power"><div id="fill"></div><span>Kuch: torting va qo'yib yuboring →</span></div>
+  <div id="power"><div id="fill"></div><span>Kuch: o'ngga torting →</span></div>
 </div>
 <div class="row" style="justify-content:center">
-  <button id="switch">2-stol</button><button id="view">🎥 Tepadan</button><button id="mic">🎤 Gaplashish</button>
+  <button id="switch">2-stol</button><button id="view">🎥 Tepadan</button><button id="mic">🎤 Gaplashish</button><button id="cam">📷 Kamera</button><button id="scan">🙂 Yuz</button>
   <button id="fineL">↺</button><button id="fineR">↻</button>
   <button id="invite">👥 Taklif</button>
 </div>
@@ -70,7 +76,8 @@ if (!code) {
   history.replaceState(null, '', `?room=${code}&stol=${params.get('stol') || 1}`);
 }
 const tableNo = params.get('stol') === '2' ? 2 : 1;
-const myName = (tg && tg.initDataUnsafe?.user?.first_name) || params.get('name') || '';
+let myName = (tg && tg.initDataUnsafe?.user?.first_name) || params.get('name') || localStorage.getItem('name') || '';
+let practice = false;
 
 let ws, seat = -1, state, players = [null, null], score = [0, 0];
 let angle = 0, power = 0, spin = [0, 0], cuePos = null, remoteAim = null;
@@ -93,14 +100,16 @@ function connect() {
       players = d.players;
       const now = players[1 - seat]?.online;
       if (d.type !== 'shot') score = d.score;
-      if (now && !before) startRtc();
-      if (!now && before) stopRtc();
+      if (now && !before) { if (myScan) send({type: 'face', img: myScan}); startRtc(); toast(`${players[1 - seat].name} stolga keldi`); }
+      if (!now && before) { stopRtc(); showFace(''); }
     }
     if (d.type === 'shot') { queue.push(d); }
     if (d.type === 'new') { apply(d.state); }
     if (d.type === 'aim') remoteAim = d;
     if (d.type === 'rtc') onRtc(d);
     if (d.price) setClock(d);
+    if ('practice' in d) practice = d.practice;
+    if (d.type === 'face') showFace(d.img);
     if (d.type === 'other') otherTable = d;
     if (d.type === 'other' || d.type === 'hello') { const o = d.type === 'hello' ? d.other : d; showOther(o?.balls || rackPreview()); $('switch').textContent = `${3 - tableNo}-stol` + (o?.online ? ` (${o.online} kishi)` : ''); }
     ui();
@@ -125,7 +134,8 @@ function targetable(n) {
   if (!g) return n !== 8;
   return shown.some((p, i) => i && p && groupOf(i) === g) ? groupOf(n) === g : n === 8;
 }
-const myTurn = () => state && !anim && !queue.length && state.winner === null && state.turn === seat && players[1 - seat]?.online;
+const myShot = () => practice || state.turn === seat;
+const myTurn = () => state && !anim && !queue.length && state.winner === null && (practice || (state.turn === seat && players[1 - seat]?.online));
 
 /* ---------- interfeys ---------- */
 function overlay(html) { $('overlay').innerHTML = html; $('overlay').style.display = html ? 'flex' : 'none'; overlay.current = html; }
@@ -185,8 +195,11 @@ function ui() {
   }
   $('score').textContent = score[0] + ' : ' + score[1];
   const other = players[1 - seat];
-  $('msg').textContent = !other?.online ? "Do'stingiz ulanishini kutyapmiz"
-    : anim ? '' : state.message + (state.winner === null ? (state.turn === seat ? ' · Siz urasiz' + (state.inHand ? " (oq sharni ko'chirsa bo'ladi)" : '') : ' · Raqib urmoqda') : '');
+  const how = state.inHand ? " (oq sharni ko'chirsa bo'ladi)" : '';
+  $('msg').textContent = anim ? ''
+    : practice ? "Mashq. Urish: stolni pastga tortib qo'yib yuboring" + how
+    : !other?.online ? `${other?.name || "Do'stingiz"} ulanishini kutyapmiz`
+    : state.message + (state.winner === null ? (state.turn === seat ? ' · Siz urasiz' + how : ` · ${other.name} urmoqda`) : '');
   $('power').classList.toggle('off', !myTurn());
   if (state.winner !== null && !anim && !queue.length && !overlay.current?.includes('id="billok"')) {
     const html = `<h2>${state.winner === seat ? 'Siz yutdingiz 🏆' : 'Raqib yutdi'}</h2><p>${state.message}</p><button class="on" id="again">Yana o'ynash</button>${clock ? '<button id="pay">🧾 Hisob</button>' : ''}`;
@@ -382,6 +395,112 @@ for (const z of [0, NEAR]) {
 const nearLight = new THREE.PointLight('#ffe7b8', 2.4, 1400, 0);
 nearLight.position.set(0, 360, NEAR); scene.add(nearLight);
 
+/* ---------- stol yonidagi do'st ---------- */
+const friend = new THREE.Group(); friend.visible = false; scene.add(friend);
+const skinMat = new THREE.MeshStandardMaterial({color: '#d9a37c', roughness: .75});
+{
+  const part = (geo, color, x, y, z, tilt = 0) => {
+    const m = new THREE.Mesh(geo, color === '#d9a37c' ? skinMat : new THREE.MeshStandardMaterial({color, roughness: .8}));
+    m.position.set(x, y, z); m.rotation.z = tilt; m.castShadow = true; friend.add(m);
+  };
+  for (const s of [-1, 1]) {
+    part(new THREE.CapsuleGeometry(24, 250, 6, 12), '#222a3a', s * 30, -190, 0);
+    part(new THREE.CapsuleGeometry(17, 190, 6, 12), '#2f6fb3', s * 88, 70, 0, s * .16);
+    part(new THREE.SphereGeometry(19, 12, 10), '#d9a37c', s * 105, -38, 0);
+  }
+  part(new THREE.CapsuleGeometry(62, 140, 8, 20), '#2f6fb3', 0, 70, 0);
+  part(new THREE.CylinderGeometry(3, 7, 540, 10), '#dcae6c', 118, -55, 14);
+}
+const faceCanvas = $('face'), fg = faceCanvas.getContext('2d');
+// bosh: skaner qilingan yuz old tomonga yopishtiriladi
+const HR = 52;
+const hairMat = new THREE.MeshStandardMaterial({color: '#2a1a10', roughness: .9});
+const skinCanvas = document.createElement('canvas'); skinCanvas.width = skinCanvas.height = 256;
+const skinTex = new THREE.CanvasTexture(skinCanvas); skinTex.colorSpace = THREE.SRGBColorSpace;
+const head = new THREE.Group(); head.position.y = 250; head.scale.set(1.14, 1.32, 1.14); friend.add(head);
+{
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(HR, 32, 24), skinMat); skull.castShadow = true; head.add(skull);
+  const hair = new THREE.Mesh(new THREE.SphereGeometry(HR + 3, 32, 16, 0, Math.PI * 2, 0, 1.25), hairMat);
+  hair.rotation.x = -.45; head.add(hair);
+  const geo = new THREE.SphereGeometry(HR + 4, 40, 32, Math.PI / 2 - 1.15, 2.3, .5, 2.1);
+  const pos = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < pos.count; i++) uv.setXY(i, .5 + pos.getX(i) / (HR * 1.9), .5 + pos.getY(i) / (HR * 1.9));
+  head.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({map: skinTex, transparent: true, color: '#e8e0da'})));
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(20, 24, 40, 16), skinMat); neck.position.y = -52; head.add(neck);
+}
+const tagCanvas = document.createElement('canvas'); tagCanvas.width = 320; tagCanvas.height = 72;
+const tagTex = new THREE.CanvasTexture(tagCanvas); tagTex.colorSpace = THREE.SRGBColorSpace;
+const tag = new THREE.Sprite(new THREE.SpriteMaterial({map: tagTex, transparent: true, depthTest: false}));
+tag.scale.set(160, 36, 1); tag.position.y = 165; friend.add(tag);
+
+let faceImg = null, shownName = null;
+function paintFace() {
+  const name = players[1 - seat]?.name || '';
+  fg.save(); fg.clearRect(0, 0, 144, 144); fg.beginPath(); fg.arc(72, 72, 70, 0, 7); fg.clip();
+  if (faceImg) fg.drawImage(faceImg, 0, 0, 144, 144);
+  else { fg.fillStyle = '#d9a37c'; fg.fillRect(0, 0, 144, 144); fg.fillStyle = '#3a1f10'; fg.font = 'bold 76px system-ui'; fg.textAlign = 'center'; fg.textBaseline = 'middle'; fg.fillText((name[0] || '?').toUpperCase(), 72, 78); }
+  fg.restore(); fg.strokeStyle = '#f5c542'; fg.lineWidth = 4; fg.beginPath(); fg.arc(72, 72, 70, 0, 7); fg.stroke();
+  paintHead();
+  faceCanvas.style.display = faceImg ? 'block' : 'none';
+}
+function paintHead() {
+  const g = skinCanvas.getContext('2d', {willReadFrequently: true});
+  g.clearRect(0, 0, 256, 256); g.globalCompositeOperation = 'source-over';
+  if (!faceImg) {  // skaner qilinmagan: oddiy yuz
+    skinMat.color.set('#d9a37c'); hairMat.color.set('#2a1a10');
+    g.fillStyle = '#2a1a10';
+    for (const x of [96, 160]) { g.beginPath(); g.arc(x, 112, 9, 0, 7); g.fill(); }
+    g.strokeStyle = '#7a3b2e'; g.lineWidth = 7; g.beginPath(); g.arc(128, 150, 34, .5, 2.6); g.stroke();
+  } else {
+    g.drawImage(faceImg, 0, 0, 256, 256);
+    const mean = (x, y) => { const d = g.getImageData(x - 8, y - 8, 16, 16).data, c = [0, 0, 0]; for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) c[k] += d[i + k] / 256; return `rgb(${c.map(Math.round)})`; };
+    skinMat.color.setStyle(mean(128, 150)); hairMat.color.setStyle(mean(128, 22));
+    g.globalCompositeOperation = 'destination-in';
+    g.save(); g.translate(128, 132); g.scale(.82, 1);
+    const fade = g.createRadialGradient(0, 0, 80, 0, 0, 122); fade.addColorStop(0, '#000'); fade.addColorStop(1, '#0000');
+    g.fillStyle = fade; g.fillRect(-200, -200, 400, 400); g.restore(); g.globalCompositeOperation = 'source-over';
+  }
+  skinTex.needsUpdate = true;
+}
+function showFace(data) {
+  if (!data) { faceImg = null; return paintFace(); }
+  if (!data.startsWith('data:image/jpeg;base64,')) return;
+  const img = new Image(); img.onload = () => { faceImg = img; paintFace(); }; img.src = data;
+}
+const SPOTS = [[-690, 0], [690, 0], [-260, -420], [260, -420], [-260, 420], [260, 420]];
+let spot = null, lean = 0;
+function placeFriend(dt) {
+  const p = seat >= 0 && players[1 - seat];
+  friend.visible = !!p?.online;
+  if (!friend.visible) { spot = null; return; }
+  if (p.name !== shownName) {
+    shownName = p.name;
+    const g = tagCanvas.getContext('2d'); g.clearRect(0, 0, 320, 72); g.fillStyle = '#000b'; g.beginPath(); g.roundRect(0, 0, 320, 72, 20); g.fill();
+    g.fillStyle = '#fff'; g.font = 'bold 38px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(p.name, 160, 38, 300);
+    tagTex.needsUpdate = true; paintFace();
+  }
+  const c = shown[0];
+  if (c && !anim) {
+    const cx = c[0] - W/2, cz = c[1] - H/2;
+    if (state.turn !== seat && remoteAim) {  // u urayapti: tayoq ortida turadi
+      const dx = -Math.cos(remoteAim.angle), dz = -Math.sin(remoteAim.angle);
+      const t = Math.min(((dx > 0 ? 640 : -640) - cx) / (dx || 1e-6), ((dz > 0 ? 390 : -390) - cz) / (dz || 1e-6));
+      spot = [cx + dx * t, cz + dz * t];
+    } else {  // siz urayapsiz: u ro'parangizda kutadi
+      const a = state.turn === seat ? angle : 0, score = s => ((s[0] - cx) * Math.cos(a) + (s[1] - cz) * Math.sin(a)) / Math.hypot(s[0] - cx, s[1] - cz);
+      const best = SPOTS.reduce((m, s) => score(s) > score(m) ? s : m);
+      if (!spot || !SPOTS.includes(spot) || score(best) > score(spot) + .15) spot = best;
+    }
+  }
+  if (!spot) spot = SPOTS[2];
+  const k = 1 - Math.exp(-dt * 4);
+  friend.position.x += (spot[0] - friend.position.x) * k; friend.position.z += (spot[1] - friend.position.z) * k;
+  const shooting = state.turn !== seat && remoteAim && !anim;
+  friend.position.y = -55 + Math.sin(performance.now() / 650) * 2.5;
+  lean += ((shooting ? .2 + remoteAim.power * .12 : 0) - lean) * k;
+  friend.rotation.set(lean, Math.atan2(-friend.position.x, -friend.position.z), 0, 'YXZ');
+}
+
 /* ---------- tayoq va nishon chizig'i ---------- */
 const cue = new THREE.Group();
 for (const [from, to, r0, r1, color] of [[0, 5, 3, 3, '#3d86c6'], [5, 12, 3, 3.1, '#f4f1e8'], [12, 250, 3.1, 5, '#dcae6c'], [250, 390, 5, 6.5, '#2c150b']]) {
@@ -432,7 +551,7 @@ function drawAim(c, a, pull) {
 }
 
 /* ---------- kamera ---------- */
-let topView = false, hallView = false, pitch = .42, aspect = 1;
+let topView = false, hallView = false, pitch = .5, aspect = 1;
 const look = V(0, 0, 0), wantPos = V(0, 800, 600), wantLook = V(0, 0, 0);
 camera.position.copy(wantPos);
 function resize() {
@@ -455,10 +574,16 @@ function aimCamera(aiming, dt) {
     const dist = Math.max(across / 2 / tan / aspect, along / 2 / tan);
     wantPos.set(0, dist, 0); wantLook.set(0, 0, 0);
     up.set(portrait ? 1 : 0, 0, portrait ? 0 : -1);
+  } else if (friend.visible && !practice && state.turn !== seat && state.winner === null) {
+    const from = V(friend.position.x, 0, friend.position.z).normalize();
+    // ro'parangizdagi odamga yaqinroq qaraymiz
+    const far = Math.hypot(friend.position.x, friend.position.z), back = portrait ? 520 : 420;
+    wantPos.copy(from).multiplyScalar(-back); wantPos.y = portrait ? 430 : 360;
+    wantLook.copy(from).multiplyScalar(far * .5); wantLook.y = 70;
   } else if (aiming !== null && c) {
     const back = portrait ? 430 : 330, dir = V(Math.cos(aiming), 0, Math.sin(aiming)), from = world(c);
     wantPos.copy(from).addScaledVector(dir, -back * Math.cos(pitch)); wantPos.y = R + back * Math.sin(pitch) + 20;
-    wantLook.copy(from).addScaledVector(dir, 170); wantLook.y = 0;
+    wantLook.copy(from).addScaledVector(dir, 170); wantLook.y = friend.visible && portrait ? 45 : 0;
   } else {
     // zarba paytida butun stol ko'rinadi
     const dist = Math.max(1190 / 2 / tan / aspect, 560 / tan) * (portrait ? .93 : 1);
@@ -500,7 +625,7 @@ function frame(now) {
     if (end >= anim.frames.length - 1) { score = anim.score; const s = anim.state; anim = null; apply(s); ui(); }
   }
   if (!anim && cuePos) shown[0] = cuePos;
-  else if (!anim && state.inHand && state.turn !== seat && remoteAim?.cue) shown[0] = remoteAim.cue;
+  else if (!anim && state.inHand && !myShot() && remoteAim?.cue) shown[0] = remoteAim.cue;
   for (let n = 0; n < 16; n++) {
     const p = shown[n];
     balls[n].visible = !!p;
@@ -510,10 +635,11 @@ function frame(now) {
   let aiming = null;
   if (strike) placeCue(strike.from, strike.angle, Math.max(1, (5 + strike.pull * 90) * (1 - ((now - strike.start) / 220) ** 2)));
   else if (!anim && state.winner === null && shown[0]) {
-    if (state.turn === seat) drawAim(shown[0], aiming = angle, power);
+    if (myShot()) drawAim(shown[0], aiming = angle, power);
     else if (remoteAim) drawAim(shown[0], aiming = remoteAim.angle, remoteAim.power);
     else aiming = angle;
   }
+  placeFriend(dt);
   aimCamera(strike ? strike.angle : aiming, dt);
   renderer.render(scene, camera);
 }
@@ -532,23 +658,37 @@ function toTable(e) {
   const hit = ray.ray.intersectPlane(plane, V(0, 0, 0));
   return hit && [hit.x + W/2, hit.z + H/2];
 }
-function onCueBall(e) {
+function ballOnScreen() {
   const r = cv.getBoundingClientRect(), p = world(shown[0]).project(camera);
-  return Math.hypot((p.x + 1) / 2 * r.width + r.left - e.clientX, (1 - p.y) / 2 * r.height + r.top - e.clientY) < 34;
+  return {x: (p.x + 1) / 2 * r.width + r.left, y: (1 - p.y) / 2 * r.height + r.top};
+}
+const onCueBall = e => { const p = ballOnScreen(); return Math.hypot(p.x - e.clientX, p.y - e.clientY) < 34; };
+function shoot() {
+  if (power > .03 && myTurn()) send({type: 'shoot', angle, power, sx: spin[0], sy: spin[1], cue: cuePos});
+  setPower(0);
 }
 const aimAt = p => { if (p) angle = Math.atan2(p[1] - shown[0][1], p[0] - shown[0][0]); };
 cv.onpointerdown = e => {
   const mine = myTurn();
   if (hallView) return;
   cv.setPointerCapture(e.pointerId);
-  drag = {kind: mine && state.inHand && onCueBall(e) ? 'cue' : 'aim', x: e.clientX, y: e.clientY};
+  drag = {kind: mine && state.inHand && onCueBall(e) ? 'cue' : 'aim', x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY};
   if (drag.kind === 'aim' && mine && topView) { aimAt(toTable(e)); sendAim(); }
 };
 cv.onpointermove = e => {
   if (!drag) return;
-  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  const dx = e.clientX - drag.x;
   drag.x = e.clientX; drag.y = e.clientY;
-  if (!topView && drag.kind === 'aim') pitch = Math.max(.14, Math.min(1.25, pitch + dy * .005));
+  // stolning istalgan joyida pastga tortilsa: tayoq orqaga ketadi, qo'yib yuborilsa uradi
+  if (drag.kind === 'aim' && !topView && myTurn()) {
+    const tx = e.clientX - drag.x0, ty = e.clientY - drag.y0;
+    if (ty > 24 && ty > Math.abs(tx) * 1.5) drag.kind = 'pull';
+  }
+  if (drag.kind === 'pull') {
+    if (!myTurn()) return;
+    setPower(Math.max(0, Math.min(1, (e.clientY - drag.y0 - 24) / 160)));
+    return;
+  }
   if (!myTurn()) return;
   if (drag.kind === 'cue') {
     const p = toTable(e); if (!p) return;
@@ -558,7 +698,8 @@ cv.onpointermove = e => {
   else angle += dx * .0035;
   sendAim();
 };
-cv.onpointerup = cv.onpointercancel = () => drag = null;
+cv.onpointerup = () => { if (drag?.kind === 'pull') shoot(); drag = null; };
+cv.onpointercancel = () => { if (drag?.kind === 'pull') setPower(0); drag = null; };
 const VIEWS = ['🎥 Tepadan', '🏠 Zal', '🎯 Tayoq'];  // tugmada keyingi ko'rinish
 let view = 0;
 $('view').onclick = () => { view = (view + 1) % 3; topView = view === 1; hallView = view === 2; $('view').textContent = VIEWS[view]; };
@@ -572,8 +713,7 @@ pw.onpointerdown = e => { if (!myTurn()) return; pulling = true; pw.setPointerCa
 pw.onpointermove = e => { if (pulling) setPower(pwValue(e)); };
 pw.onpointerup = e => {
   if (!pulling) return; pulling = false;
-  if (power > .03 && myTurn()) send({type: 'shoot', angle, power, sx: spin[0], sy: spin[1], cue: cuePos});
-  setPower(0);
+  shoot();
 };
 pw.onpointercancel = () => { pulling = false; setPower(0); };
 
@@ -677,8 +817,78 @@ $('mic').onclick = async () => {
   $('mic').classList.toggle('on', !!mic);
 };
 
+let toastTimer;
+function toast(text) { $('toast').textContent = text; $('toast').style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').style.display = 'none', 3500); }
+
+// yuz: rasm va kichik kadrlar faqat raqibga, server orqali boradi (serverda saqlanmaydi)
+let myScan = localStorage.getItem('scan') || '';
+const grab = document.createElement('canvas'); grab.width = grab.height = 256;
+function crop(source, w, h, size, quality) {  // o'rtadagi yuz qismi
+  const s = Math.min(w, h) * .72;
+  grab.width = grab.height = size;
+  grab.getContext('2d').drawImage(source, (w - s) / 2, (h - s) / 2, s, s, 0, 0, size, size);
+  return grab.toDataURL('image/jpeg', quality);
+}
+const camera2 = () => navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: 640, height: 640}});
+async function scanFace(done) {
+  overlay(`<h2>Yuzingizni skaner qiling</h2><p>Yuzingizni doira ichiga joylang. Uni faqat raqibingiz ko'radi.</p>
+    <div id="scanbox"><video id="preview" muted playsinline autoplay></video><i></i></div>
+    <button class="on" id="snap">📸 Skaner qilish</button>
+    <label id="pick" hidden>📷 Surat tanlash<input type="file" id="file" accept="image/*" capture="user" hidden></label>
+    <button id="skip">O'tkazib yuborish</button>`);
+  let stream = null;
+  const finish = data => {
+    stream?.getTracks().forEach(t => t.stop());
+    if (data) { myScan = data; localStorage.setItem('scan', data); if (players[1 - seat]?.online) send({type: 'face', img: data}); }
+    overlay(''); done?.(); ui();
+  };
+  $('skip').onclick = () => finish('');
+  $('file').onchange = async () => {
+    const f = $('file').files[0]; if (!f) return;
+    const img = await createImageBitmap(f, {imageOrientation: 'from-image'});
+    finish(crop(img, img.width, img.height, 256, .82));
+  };
+  const noCamera = () => { $('scanbox').hidden = $('snap').hidden = true; $('pick').hidden = false; };
+  try {
+    stream = await camera2();
+    const v = $('preview');
+    if (!v) return stream.getTracks().forEach(t => t.stop());
+    v.srcObject = stream; await v.play();
+    $('snap').onclick = () => v.videoWidth && finish(crop(v, v.videoWidth, v.videoHeight, 256, .82));
+  } catch { noCamera(); }
+}
+$('scan').onclick = () => { if (!cam) scanFace(); else toast("Avval kamerani o'chiring"); };
+
+let cam = null, camTimer;
+const video = document.createElement('video'); video.muted = true; video.playsInline = true;
+function sendFace() {
+  if (!video.videoWidth || !players[1 - seat]?.online || ws.bufferedAmount > 100000) return;
+  send({type: 'face', img: crop(video, video.videoWidth, video.videoHeight, 192, .6)});
+}
+$('cam').onclick = async () => {
+  if (cam) {
+    cam.getTracks().forEach(t => t.stop()); cam = null; clearInterval(camTimer); send({type: 'face', img: myScan});
+  } else {
+    try { cam = await camera2(); }
+    catch { return toast("Kameraga ruxsat yo'q. Havolani Chrome'da oching."); }
+    video.srcObject = cam; await video.play(); camTimer = setInterval(sendFace, 125);
+  }
+  $('cam').textContent = cam ? '📷 Kamera yoniq' : '📷 Kamera';
+  $('cam').classList.toggle('on', !!cam);
+};
+
 requestAnimationFrame(frame);
-connect();
+const enter = () => myScan || sessionStorage.getItem('noscan') ? connect()
+  : scanFace(() => { sessionStorage.setItem('noscan', '1'); connect(); });
+if (myName) enter();
+else {
+  overlay('<h2>Ismingiz nima?</h2><p>Do\'stingiz sizni shu ism bilan ko\'radi.</p><input id="nick" maxlength="20"><button class="on" id="enter">Davom etish</button>');
+  $('enter').onclick = () => {
+    const v = $('nick').value.trim();
+    if (!v) return $('nick').focus();
+    myName = v; localStorage.setItem('name', v); overlay(''); audio().resume(); enter();
+  };
+}
 </script>
 </body>
 </html>
