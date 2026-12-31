@@ -265,12 +265,13 @@ class Room:
         self.busy_until = 0.0
         self.started = None  # birinchi zarba vaqti
         self.bill = None
+        self.matched = False  # ikkinchi o'yinchi kelguncha mashq rejimi
         self.touched = time.time()
 
     def info(self):
         return {"players": [{"name": s["name"], "online": s["ws"] is not None} if s else None
                             for s in self.seats], "score": self.score,
-                "price": PRICE, "bill": self.bill,
+                "price": PRICE, "bill": self.bill, "practice": not self.matched,
                 "clock": {"start": clock_time(self.started), "elapsed": time.time() - self.started}
                          if self.started else None}
 
@@ -300,6 +301,10 @@ class Room:
         empty = [i for i in free if self.seats[i] is None]
         seat = (mine or empty or free)[0]
         self.seats[seat] = {"token": token if mine else secrets.token_hex(8), "name": name, "ws": ws}
+        if not self.matched and all(s and s["ws"] is not None for s in self.seats):
+            self.matched = True
+            self.busy_until = 0.0
+            self.game = Game()  # mashqdan keyin sharlar qaytadan teriladi
         return seat
 
 
@@ -357,6 +362,8 @@ async def socket(request):
     await ws.send_json({"type": "hello", "seat": seat, "token": me["token"],
                         "state": room.game.state(), "other": summary(ROOMS.get(neighbor(key))), **room.info()})
     await room.send({"type": "room", **room.info()})
+    if room.matched and room.game.is_break:
+        await room.send({"type": "new", "state": room.game.state(), **room.info()}, skip=ws)
     await tell_neighbor(key)
     try:
         async for msg in ws:
@@ -370,12 +377,16 @@ async def socket(request):
             try:
                 d = json.loads(msg.data)
                 kind = d["type"]
-                if kind in ("rtc", "aim"):
+                if kind in ("rtc", "aim", "face"):
                     await room.send({**d, "from": seat}, skip=ws)
                 elif kind == "shoot":
                     g = room.game
-                    if (g.winner is not None or g.turn != seat or time.time() < room.busy_until
-                            or not other or other["ws"] is None):
+                    practice = not room.matched
+                    if g.winner is not None or time.time() < room.busy_until:
+                        continue
+                    if practice:
+                        g.turn = seat
+                    elif g.turn != seat or not other or other["ws"] is None:
                         continue
                     args = (num(d["angle"], -10, 10), num(d["power"], 0, 1),
                             num(d.get("sx", 0), -1, 1), num(d.get("sy", 0), -1, 1),
@@ -387,7 +398,13 @@ async def socket(request):
                     finally:
                         room.busy_until = 0.0
                     room.busy_until = time.time() + len(res["frames"]) / 60 * .9
-                    if g.winner is not None:
+                    if practice:
+                        if room.game is not g:  # hisoblash paytida do'st keldi
+                            continue
+                        g.turn, g.groups, g.message = seat, [None, None], "Mashq"
+                        if g.winner is not None:
+                            room.game = g = Game(seat)
+                    elif g.winner is not None:
                         room.score[g.winner] += 1
                     await room.send({"type": "shot", "frames": res["frames"], "events": res["events"],
                                      "state": g.state(), **room.info()})
