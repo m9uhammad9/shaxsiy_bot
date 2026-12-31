@@ -291,6 +291,21 @@ def get_room(code):
         ROOMS[code] = Room()
     return ROOMS[code]
 
+def neighbor(key):
+    return key[:-1] + ("2" if key[-1] == "1" else "1")
+
+def summary(room):
+    if not room:
+        return {"balls": None, "online": 0}
+    return {"balls": room.game.state()["balls"],
+            "online": sum(1 for s in room.seats if s and s["ws"] is not None)}
+
+async def tell_neighbor(key):
+    """Qo'shni stoldagilar bu stolni ham ko'rib turadi."""
+    other = ROOMS.get(neighbor(key))
+    if other:
+        await other.send({"type": "other", **summary(ROOMS.get(key))})
+
 def new_code():
     return secrets.token_urlsafe(9)
 
@@ -304,9 +319,10 @@ async def socket(request):
     code = request.query.get("room", "")
     if not (6 <= len(code) <= 32):
         raise web.HTTPBadRequest()
+    key = code + (":2" if request.query.get("stol") == "2" else ":1")
     ws = web.WebSocketResponse(heartbeat=25, max_msg_size=64 * 1024)
     await ws.prepare(request)
-    room = get_room(code)
+    room = get_room(key)
     seat = room.sit(request.query.get("token", ""), request.query.get("name", "")[:20] or "O'yinchi", ws) if room else None
     if seat is None:
         await ws.send_json({"type": "full"})
@@ -314,8 +330,9 @@ async def socket(request):
         return ws
     me = room.seats[seat]
     await ws.send_json({"type": "hello", "seat": seat, "token": me["token"],
-                        "state": room.game.state(), **room.info()})
+                        "state": room.game.state(), "other": summary(ROOMS.get(neighbor(key))), **room.info()})
     await room.send({"type": "room", **room.info()})
+    await tell_neighbor(key)
     try:
         async for msg in ws:
             room.touched = time.time()
@@ -348,23 +365,30 @@ async def socket(request):
                         room.score[g.winner] += 1
                     await room.send({"type": "shot", "frames": res["frames"], "events": res["events"],
                                      "state": g.state(), **room.info()})
+                    await tell_neighbor(key)
                 elif kind == "rematch" and room.game.winner is not None:
                     room.game = Game(1 - room.game.breaker)
                     await room.send({"type": "new", "state": room.game.state(), **room.info()})
+                    await tell_neighbor(key)
             except (KeyError, ValueError, TypeError):
                 continue
     finally:
         if me["ws"] is ws:
             me["ws"] = None
         await room.send({"type": "room", **room.info()})
+        await tell_neighbor(key)
     return ws
 
 async def index(request):
     return web.FileResponse(Path(__file__).with_name("billiard.html"), headers={"Cache-Control": "no-cache"})
 
+async def three(request):
+    return web.FileResponse(Path(__file__).with_name("three.module.min.js"),
+                            headers={"Content-Type": "text/javascript", "Cache-Control": "max-age=86400"})
+
 async def start_web():
     app = web.Application()
-    app.add_routes([web.get("/", index), web.get("/ws", socket)])
+    app.add_routes([web.get("/", index), web.get("/ws", socket), web.get("/three.js", three)])
     runner = web.AppRunner(app, access_log=None)  # xona kodi logga tushmasin
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()

@@ -121,14 +121,15 @@ async def show_billiard(m: Message):
     domain = os.getenv("RAILWAY_PUBLIC_DOMAIN")
     if not domain:
         return await m.answer("Bilyard uchun Railway'da servisga domen ulash kerak.")
-    url = f"https://{domain}/?room={billiard.new_code()}"
-    share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Bilyard o'ynaymizmi?"})
-    await m.answer(
-        f"Yangi stol tayyor. Do'stingizga shu havolani yuboring:\n{url}",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎱 O'ynash", web_app=WebAppInfo(url=url))],
-            [InlineKeyboardButton(text="👥 Do'stga yuborish", url=share)],
-        ]))
+    code = billiard.new_code()
+    lines, buttons = ["Zal tayyor, ikkita stol bor. Do'stingizga stol havolasini yuboring:"], []
+    for n in (1, 2):
+        url = f"https://{domain}/?room={code}&stol={n}"
+        share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Bilyard o'ynaymizmi?"})
+        lines.append(f"{n}-stol: {url}")
+        buttons.append([InlineKeyboardButton(text=f"🎱 {n}-stol", web_app=WebAppInfo(url=url)),
+                        InlineKeyboardButton(text="👥 Yuborish", url=share)])
+    await m.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 @dp.message(F.text)
 async def text_in(m: Message):
