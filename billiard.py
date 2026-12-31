@@ -3,7 +3,9 @@
 Hamma zarba serverda hisoblanadi, ikkala o'yinchi bir xil kadrlarni ko'radi.
 """
 import asyncio, json, math, os, random, secrets, time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from aiohttp import web, WSMsgType
 
 # o'lchamlar: 1000 birlik = 2.54 m stol
@@ -12,6 +14,14 @@ G = 3862.0
 MU_SLIDE, MU_ROLL = 0.2, 0.016
 E_BALL, E_RAIL = 0.95, 0.78
 MAX_SPEED = 3200.0
+TZ = ZoneInfo("Asia/Tashkent")
+PRICE = int(os.getenv("BILLIARD_PRICE", "40000"))  # 1 soat, so'm
+
+def clock_time(ts):
+    return datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
+
+def cost(seconds):
+    return round(PRICE * seconds / 3600 / 100) * 100  # 100 so'mgacha yaxlitlanadi
 HEAD_X, FOOT_X = W * 0.25, W * 0.75
 
 POCKETS = [(-7, -7, 24), (W / 2, -15, 20), (W + 7, -7, 24),
@@ -253,11 +263,26 @@ class Room:
         self.seats = [None, None]  # {"token", "name", "ws"}
         self.score = [0, 0]
         self.busy_until = 0.0
+        self.started = None  # birinchi zarba vaqti
+        self.bill = None
         self.touched = time.time()
 
     def info(self):
         return {"players": [{"name": s["name"], "online": s["ws"] is not None} if s else None
-                            for s in self.seats], "score": self.score}
+                            for s in self.seats], "score": self.score,
+                "price": PRICE, "bill": self.bill,
+                "clock": {"start": clock_time(self.started), "elapsed": time.time() - self.started}
+                         if self.started else None}
+
+    def stop_clock(self):
+        if not self.started:
+            return False
+        end = time.time()
+        seconds = int(end - self.started)
+        self.bill = {"id": secrets.token_hex(4), "start": clock_time(self.started), "end": clock_time(end),
+                     "seconds": seconds, "price": PRICE, "total": cost(seconds)}
+        self.started = None
+        return True
 
     async def send(self, msg, skip=None):
         for s in self.seats:
@@ -356,6 +381,7 @@ async def socket(request):
                             num(d.get("sx", 0), -1, 1), num(d.get("sy", 0), -1, 1),
                             [num(v, 0, W) for v in d["cue"]] if d.get("cue") else None)
                     room.busy_until = math.inf
+                    room.started = room.started or time.time()
                     try:
                         res = await asyncio.to_thread(g.shoot, *args)
                     finally:
@@ -366,6 +392,8 @@ async def socket(request):
                     await room.send({"type": "shot", "frames": res["frames"], "events": res["events"],
                                      "state": g.state(), **room.info()})
                     await tell_neighbor(key)
+                elif kind == "stop" and room.stop_clock():
+                    await room.send({"type": "room", **room.info()})
                 elif kind == "rematch" and room.game.winner is not None:
                     room.game = Game(1 - room.game.breaker)
                     await room.send({"type": "new", "state": room.game.state(), **room.info()})
