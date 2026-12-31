@@ -1,9 +1,12 @@
 import asyncio, os, re, sqlite3
 from datetime import datetime
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
+
+import billiard
 
 TOKEN = os.environ["BOT_TOKEN"]
 OWNER = int(os.getenv("OWNER_ID", "6328362853"))
@@ -58,6 +61,7 @@ def plan():
 kb = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text="📋 Reja"), KeyboardButton(text="💰 Bugun")],
     [KeyboardButton(text="📊 Oy"), KeyboardButton(text="↩️ Oxirgisini o'chirish")],
+    [KeyboardButton(text="🎱 Bilyard")],
 ])
 
 HELP = """Xarajat: 25000 tushlik  yoki  25 ming taksi
@@ -66,7 +70,8 @@ Vazifa: v 09:00 sport  (vaqt ixtiyoriy)
 Har kungi ish: h 06:30 yugurish
 Har kungi ishni bekor qilish: /stop yugurish
 Bajarildi: ok 3
-Ertalabki reja vaqti: /vaqt 07:00"""
+Ertalabki reja vaqti: /vaqt 07:00
+Do'st bilan bilyard: 🎱 Bilyard"""
 
 dp = Dispatcher()
 dp.message.filter(F.from_user.id == OWNER)  # faqat siz uchun
@@ -111,6 +116,20 @@ async def undo(m: Message):
     q("DELETE FROM money WHERE id=?", r[0][0])
     await m.answer(f"O'chirildi: {r[0][2]} {fmt(abs(r[0][1]))}")
 
+@dp.message(F.text == "🎱 Bilyard")
+async def show_billiard(m: Message):
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN")
+    if not domain:
+        return await m.answer("Bilyard uchun Railway'da servisga domen ulash kerak.")
+    url = f"https://{domain}/?room={billiard.new_code()}"
+    share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Bilyard o'ynaymizmi?"})
+    await m.answer(
+        f"Yangi stol tayyor. Do'stingizga shu havolani yuboring:\n{url}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎱 O'ynash", web_app=WebAppInfo(url=url))],
+            [InlineKeyboardButton(text="👥 Do'stga yuborish", url=share)],
+        ]))
+
 @dp.message(F.text)
 async def text_in(m: Message):
     s = m.text.strip()
@@ -146,6 +165,7 @@ async def morning(bot: Bot):
 async def main():
     bot = Bot(TOKEN)
     task = asyncio.create_task(morning(bot))
+    await billiard.start_web()
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

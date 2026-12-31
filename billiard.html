@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Bilyard</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;background:#0e1116;color:#eef1f5;font:14px system-ui,sans-serif}
+  body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
+  .row{display:flex;gap:8px;align-items:center;padding:6px 0}
+  .player{flex:1;min-width:0;border:2px solid #2a313c;border-radius:12px;padding:6px 10px}
+  .player.turn{border-color:#f5c542;background:#2a2512}
+  .player b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .player small{color:#9aa4b2;display:block;min-height:17px}
+  .dots{display:flex;gap:3px;min-height:12px;margin-top:3px}
+  .dots i{width:11px;height:11px;border-radius:50%}
+  #score{font-size:20px;font-weight:700}
+  #msg{text-align:center;min-height:20px;color:#f5c542}
+  #stage{flex:1;min-height:0;position:relative}
+  canvas#table{position:absolute;inset:0;margin:auto;touch-action:none}
+  button{border:0;border-radius:10px;background:#2a313c;color:inherit;font:inherit;padding:10px 12px}
+  button.on{background:#1f8f4e}
+  #power{flex:1;height:48px;border-radius:24px;background:#2a313c;position:relative;overflow:hidden;touch-action:none}
+  #fill{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,#2ecc71,#f1c40f,#e74c3c);background-size:100vw}
+  #power span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-shadow:0 1px 3px #000}
+  #power.off{opacity:.4}
+  #spin{width:48px;height:48px;touch-action:none}
+  #overlay{position:fixed;inset:0;background:#000b;display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;z-index:2}
+  #overlay h2{font-size:24px}
+  input{width:min(90vw,340px);padding:10px;border-radius:8px;border:1px solid #444;background:#161b22;color:#fff;-webkit-user-select:text;user-select:text}
+</style>
+</head>
+<body>
+<div class="row">
+  <div class="player" id="p0"><b></b><small></small><div class="dots"></div></div>
+  <div id="score">0 : 0</div>
+  <div class="player" id="p1"><b></b><small></small><div class="dots"></div></div>
+</div>
+<div id="msg"></div>
+<div id="stage"><canvas id="table"></canvas></div>
+<div class="row">
+  <canvas id="spin" width="96" height="96" title="Aylantirish"></canvas>
+  <div id="power"><div id="fill"></div><span>Kuch: torting va qo'yib yuboring →</span></div>
+</div>
+<div class="row" style="justify-content:center">
+  <button id="mic">🎤 Gaplashish</button>
+  <button id="fineL">↺</button><button id="fineR">↻</button>
+  <button id="invite">👥 Taklif</button>
+</div>
+<div id="overlay"></div>
+<audio id="remote" autoplay playsinline></audio>
+<script>
+"use strict";
+const W = 1000, H = 500, R = 11.25, M = 44;
+const COLORS = ['#f4f1e8','#f2c200','#1c4fbd','#d4251f','#5b2a8c','#ec6a12','#127a43','#7c1520','#151515'];
+const colorOf = n => COLORS[n > 8 ? n - 8 : n];
+const $ = id => document.getElementById(id);
+const tg = window.Telegram && Telegram.WebApp;
+if (tg && tg.initData) { tg.ready(); tg.expand(); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); }
+
+const params = new URLSearchParams(location.search);
+let code = params.get('room');
+if (!code) {
+  code = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => (b % 36).toString(36)).join('');
+  history.replaceState(null, '', '?room=' + code);
+}
+const myName = (tg && tg.initDataUnsafe?.user?.first_name) || params.get('name') || '';
+
+let ws, seat = -1, state, players = [null, null], score = [0, 0];
+let angle = 0, power = 0, spin = [0, 0], cuePos = null, remoteAim = null;
+let anim = null, queue = [];
+const orient = Array.from({length: 16}, () => [1,0,0, 0,1,0, 0,0,1]);
+let shown = Array(16).fill(null);
+
+/* ---------- ulanish ---------- */
+function connect() {
+  const token = localStorage.getItem('t-' + code) || '';
+  const q = new URLSearchParams({room: code, token, name: myName});
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?${q}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = e => {
+    if (typeof e.data !== 'string') return playChunk(e.data);
+    const d = JSON.parse(e.data);
+    if (d.type === 'full') { seat = -2; return overlay('<h2>Bu stol band</h2><p>Ikki o\'yinchi allaqachon o\'ynayapti.</p>'); }
+    if (d.type === 'hello') { seat = d.seat; localStorage.setItem('t-' + code, d.token); anim = null; queue = []; apply(d.state); }
+    if (d.players) {
+      const before = players[1 - seat]?.online;
+      players = d.players;
+      const now = players[1 - seat]?.online;
+      if (d.type !== 'shot') score = d.score;
+      if (now && !before) startRtc();
+      if (!now && before) stopRtc();
+    }
+    if (d.type === 'shot') { queue.push(d); }
+    if (d.type === 'new') { apply(d.state); }
+    if (d.type === 'aim') remoteAim = d;
+    if (d.type === 'rtc') onRtc(d);
+    ui();
+  };
+  ws.onclose = () => { if (seat !== -2) { $('msg').textContent = 'Aloqa uzildi, qayta ulanmoqda…'; players = [null, null]; stopRtc(); setTimeout(connect, 1500); } };
+}
+const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+
+function apply(s) {
+  state = s; remoteAim = null;
+  shown = s.balls.map(p => p && p.slice());
+  cuePos = null; spin = [0, 0]; drawSpin();
+  // oq shardan eng yaqin nishonga qarab turamiz
+  const c = shown[0];
+  let best = null;
+  shown.forEach((p, i) => { if (i && p && targetable(i)) { const d = Math.hypot(p[0]-c[0], p[1]-c[1]); if (!best || d < best[0]) best = [d, p]; } });
+  if (best) angle = s.isBreak ? 0 : Math.atan2(best[1][1]-c[1], best[1][0]-c[0]);
+}
+const groupOf = n => n < 8 ? 'solid' : n > 8 ? 'stripe' : 'eight';
+function targetable(n) {
+  const g = state.groups[state.turn];
+  if (!g) return n !== 8;
+  return shown.some((p, i) => i && p && groupOf(i) === g) ? groupOf(n) === g : n === 8;
+}
+const myTurn = () => state && !anim && !queue.length && state.winner === null && state.turn === seat && players[1 - seat]?.online;
+
+/* ---------- interfeys ---------- */
+function overlay(html) { $('overlay').innerHTML = html; $('overlay').style.display = html ? 'flex' : 'none'; overlay.current = html; }
+function inviteLink() { return location.origin + '/?room=' + code; }
+function showInvite() {
+  overlay(`<h2>Do'stingizni chaqiring</h2><p>Shu havolani unga yuboring:</p>
+    <input readonly value="${inviteLink()}">
+    <button class="on" id="share">Telegramda yuborish</button><button id="copy">Nusxa olish</button><button id="close">Yopish</button>`);
+  $('share').onclick = () => {
+    const u = 'https://t.me/share/url?url=' + encodeURIComponent(inviteLink()) + '&text=' + encodeURIComponent("Bilyard o'ynaymizmi?");
+    tg && tg.initData ? tg.openTelegramLink(u) : window.open(u, '_blank');
+  };
+  $('copy').onclick = () => navigator.clipboard.writeText(inviteLink()).then(() => $('copy').textContent = 'Nusxa olindi ✓');
+  $('close').onclick = () => overlay('');
+}
+$('invite').onclick = showInvite;
+
+function ui() {
+  if (!state) return;
+  for (const i of [0, 1]) {
+    const el = $('p' + i), p = players[i];
+    el.classList.toggle('turn', state.winner === null && state.turn === i);
+    el.querySelector('b').textContent = p ? p.name + (i === seat ? ' (siz)' : '') : "Do'st kutilmoqda";
+    const g = state.groups[i];
+    el.querySelector('small').textContent = p && !p.online ? 'uzilgan' : g ? (g === 'solid' ? 'Butun sharlar' : "Yo'l-yo'l sharlar") : 'Guruh ochiq';
+    const dots = el.querySelector('.dots'); dots.innerHTML = '';
+    if (g) shown.forEach((b, n) => { if (n && b && groupOf(n) === g) { const d = document.createElement('i'); d.style.background = n > 8 ? `linear-gradient(#fff 25%,${colorOf(n)} 25% 75%,#fff 75%)` : colorOf(n); dots.append(d); } });
+  }
+  $('score').textContent = score[0] + ' : ' + score[1];
+  const other = players[1 - seat];
+  $('msg').textContent = !other?.online ? "Do'stingiz ulanishini kutyapmiz"
+    : anim ? '' : state.message + (state.winner === null ? (state.turn === seat ? ' · Siz urasiz' + (state.inHand ? " (oq sharni ko'chirsa bo'ladi)" : '') : ' · Raqib urmoqda') : '');
+  $('power').classList.toggle('off', !myTurn());
+  if (state.winner !== null && !anim && !queue.length) {
+    const html = `<h2>${state.winner === seat ? 'Siz yutdingiz 🏆' : 'Raqib yutdi'}</h2><p>${state.message}</p><button class="on" id="again">Yana o'ynash</button>`;
+    if (overlay.current !== html) { overlay(html); $('again').onclick = () => send({type: 'rematch'}); }
+  } else if (overlay.current?.includes('id="again"')) overlay('');
+}
+
+/* ---------- stol ---------- */
+const cv = $('table'), ctx = cv.getContext('2d');
+let scale = 1, vertical = false, dpr = 1, felt;
+function resize() {
+  const box = $('stage').getBoundingClientRect();
+  vertical = box.height > box.width;
+  const tw = W + 2 * M, th = H + 2 * M;
+  const [vw, vh] = vertical ? [th, tw] : [tw, th];
+  scale = Math.min(box.width / vw, box.height / vh);
+  dpr = Math.min(2, devicePixelRatio || 1);
+  cv.style.width = vw * scale + 'px'; cv.style.height = vh * scale + 'px';
+  cv.width = vw * scale * dpr; cv.height = vh * scale * dpr;
+  felt = makeTable();
+  sprites.clear();
+}
+new ResizeObserver(resize).observe($('stage'));
+function tableTransform(c) {
+  const k = scale * dpr;
+  if (vertical) c.setTransform(0, k, -k, 0, (H + M) * k, M * k);
+  else c.setTransform(k, 0, 0, k, M * k, M * k);
+}
+function toTable(e) {
+  const r = cv.getBoundingClientRect(), x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
+  return vertical ? [y - M, H + M - x] : [x - M, y - M];
+}
+function makeTable() {
+  const c = document.createElement('canvas'); c.width = cv.width; c.height = cv.height;
+  const g = c.getContext('2d'); tableTransform(g);
+  const wood = g.createLinearGradient(0, -M, 0, H + M);
+  wood.addColorStop(0, '#6b3d1c'); wood.addColorStop(.5, '#4a2710'); wood.addColorStop(1, '#6b3d1c');
+  g.fillStyle = wood; g.beginPath(); g.roundRect(-M, -M, W + 2*M, H + 2*M, 26); g.fill();
+  const cloth = g.createRadialGradient(W/2, H/2, 50, W/2, H/2, 620);
+  cloth.addColorStop(0, '#178a57'); cloth.addColorStop(1, '#0b5a39');
+  g.fillStyle = cloth; g.fillRect(-18, -18, W + 36, H + 36);
+  const poly = pts => { g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(...p) : g.moveTo(...p)); g.closePath(); g.fill(); };
+  g.fillStyle = '#0a4a2f';
+  for (const [y, o] of [[0, -18], [H, H + 18]]) {
+    poly([[30, y], [479, y], [485, o], [12, o]]);
+    poly([[521, y], [970, y], [988, o], [515, o]]);
+  }
+  for (const [x, o] of [[0, -18], [W, W + 18]]) poly([[x, 30], [x, 470], [o, 488], [o, 12]]);
+  for (const [x, y, r] of [[-7,-7,24],[500,-15,20],[1007,-7,24],[-7,507,24],[500,515,20],[1007,507,24]]) {
+    g.fillStyle = '#b8892f'; g.beginPath(); g.arc(x, y, r + 3, 0, 7); g.fill();
+    g.fillStyle = '#050505'; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  }
+  g.fillStyle = '#e9ddc0';
+  for (let i = 1; i < 8; i++) if (i !== 4) for (const y of [-31, H + 31]) { g.beginPath(); g.arc(i * W/8, y, 3.5, 0, 7); g.fill(); }
+  for (let i = 1; i < 4; i++) for (const x of [-31, W + 31]) { g.beginPath(); g.arc(x, i * H/4, 3.5, 0, 7); g.fill(); }
+  g.strokeStyle = '#ffffff30'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(250, 0); g.lineTo(250, H); g.stroke();
+  return c;
+}
+
+/* ---------- sharlar: haqiqiy dumalash ---------- */
+function rotate(n, dx, dy) {
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-3 || d > 80) return;
+  const ax = -dy / d, ay = dx / d, a = -d / R, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+  const Q = [t*ax*ax + c, t*ax*ay, s*ay,  t*ax*ay, t*ay*ay + c, -s*ax,  -s*ay, s*ax, c];
+  const O = orient[n], out = Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) out[i*3+j] = Q[i*3]*O[j] + Q[i*3+1]*O[3+j] + Q[i*3+2]*O[6+j];
+  orient[n] = out;
+}
+const digits = new Map();
+function digitMask(n) {
+  if (!digits.has(n)) {
+    const c = document.createElement('canvas'); c.width = c.height = 48;
+    const g = c.getContext('2d'); g.font = 'bold 34px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(n, 24, 26);
+    digits.set(n, g.getImageData(0, 0, 48, 48).data);
+  }
+  return digits.get(n);
+}
+const sprites = new Map();
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+function ballSprite(n) {
+  const size = Math.max(8, Math.ceil(2 * R * scale * dpr));
+  let s = sprites.get(n);
+  const O = orient[n], key = O.map(v => v.toFixed(2)).join();
+  if (s && s.key === key) return s.canvas;
+  if (!s) { const canvas = document.createElement('canvas'); canvas.width = canvas.height = size; s = {canvas, g: canvas.getContext('2d')}; sprites.set(n, s); }
+  s.key = key;
+  const img = s.g.createImageData(size, size), px = img.data, base = rgb(colorOf(n)), white = [244, 241, 232], mask = n ? digitMask(n) : null;
+  for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) {
+    let x = (i + .5) / size * 2 - 1, y = (j + .5) / size * 2 - 1;
+    const rr = x*x + y*y;
+    const alpha = Math.max(0, Math.min(1, (1 - Math.sqrt(rr)) * size / 2));
+    if (!alpha) continue;
+    let z = Math.sqrt(Math.max(0, 1 - rr));
+    // ekran nuqtasi -> stol koordinatasi -> sharning o'z koordinatasi
+    const [tx, ty] = vertical ? [y, -x] : [x, y];
+    const bx = O[0]*tx + O[3]*ty + O[6]*z, by = O[1]*tx + O[4]*ty + O[7]*z, bz = O[2]*tx + O[5]*ty + O[8]*z;
+    let col = n > 8 && Math.abs(by) > .55 ? white : base;
+    if (n && Math.abs(bz) > .84) {
+      col = white;
+      const u = Math.floor((bx * Math.sign(bz) / .55 + 1) * 24), v = Math.floor((by / .55 + 1) * 24);
+      if (u >= 0 && u < 48 && v >= 0 && v < 48 && mask[(v*48 + u)*4 + 3] > 100) col = [15, 15, 15];
+    }
+    if (!n && Math.abs(bz) > .97) col = [200, 30, 30];
+    const light = .42 + .66 * Math.max(0, -.42*x - .5*y + .75*z), gloss = Math.pow(Math.max(0, -.3*x - .36*y + .88*z), 40) * 190;
+    const k = (j * size + i) * 4;
+    px[k] = col[0]*light + gloss; px[k+1] = col[1]*light + gloss; px[k+2] = col[2]*light + gloss; px[k+3] = alpha * 255;
+  }
+  s.g.putImageData(img, 0, 0);
+  return s.canvas;
+}
+
+/* ---------- nishon va tayoq ---------- */
+function predict(c, a) {
+  const dx = Math.cos(a), dy = Math.sin(a);
+  let t = 2000, hit = null;
+  if (dx > 1e-6) t = Math.min(t, (W - R - c[0]) / dx); if (dx < -1e-6) t = Math.min(t, (R - c[0]) / dx);
+  if (dy > 1e-6) t = Math.min(t, (H - R - c[1]) / dy); if (dy < -1e-6) t = Math.min(t, (R - c[1]) / dy);
+  shown.forEach((p, i) => {
+    if (!i || !p) return;
+    const ox = p[0] - c[0], oy = p[1] - c[1], along = ox*dx + oy*dy, off = ox*ox + oy*oy - along*along;
+    if (along > 0 && off < 4*R*R) { const d = along - Math.sqrt(4*R*R - off); if (d < t) { t = d; hit = [i, p]; } }
+  });
+  return {x: c[0] + dx*t, y: c[1] + dy*t, hit};
+}
+function line(a, b, c, d, style, w) { ctx.strokeStyle = style; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(a, b); ctx.lineTo(c, d); ctx.stroke(); }
+function drawAim(c, a, pw, mine) {
+  const p = predict(c, a);
+  ctx.globalAlpha = mine ? 1 : .55;
+  line(c[0], c[1], p.x, p.y, '#ffffffb0', 1.5);
+  ctx.strokeStyle = '#ffffffb0'; ctx.beginPath(); ctx.arc(p.x, p.y, R, 0, 7); ctx.stroke();
+  if (p.hit) {
+    const [, b] = p.hit, nx = (b[0] - p.x) / (2*R), ny = (b[1] - p.y) / (2*R);
+    line(b[0], b[1], b[0] + nx*55, b[1] + ny*55, '#ffffffb0', 1.5);
+    const dot = Math.cos(a)*nx + Math.sin(a)*ny;
+    line(p.x, p.y, p.x + (Math.cos(a) - dot*nx)*55, p.y + (Math.sin(a) - dot*ny)*55, '#ffffff70', 1.5);
+  }
+  const dx = Math.cos(a), dy = Math.sin(a), from = R + 6 + pw * 90;
+  ctx.lineCap = 'round';
+  const seg = (s, e, col, w) => line(c[0] - dx*s, c[1] - dy*s, c[0] - dx*e, c[1] - dy*e, col, w);
+  seg(from, from + 360, '#d9a866', 6); seg(from + 240, from + 360, '#3b1d10', 8); seg(from, from + 8, '#3d86c6', 5.5);
+  ctx.lineCap = 'butt';
+  ctx.globalAlpha = 1;
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!state || !felt) return;
+  if (!anim && queue.length) { const d = queue.shift(); anim = {...d, start: now, last: 0, ev: 0}; remoteAim = null; ui(); }
+  if (anim) {
+    const t = (now - anim.start) / 1000, end = Math.min(anim.frames.length - 1, Math.floor(t * 60));
+    for (let f = anim.last; f <= end; f++) {
+      const cur = anim.frames[f];
+      for (let n = 0; n < 16; n++) {
+        if (cur[n] && shown[n]) rotate(n, cur[n][0] - shown[n][0], cur[n][1] - shown[n][1]);
+        shown[n] = cur[n];
+      }
+    }
+    anim.last = end + 1;
+    while (anim.ev < anim.events.length && anim.events[anim.ev][0] <= t) { const [, k, v] = anim.events[anim.ev++]; sound(k, v); }
+    if (end >= anim.frames.length - 1) { score = anim.score; const s = anim.state; anim = null; apply(s); ui(); }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); ctx.drawImage(felt, 0, 0);
+  tableTransform(ctx);
+  if (!anim && cuePos) shown[0] = cuePos;
+  else if (myTurn() === false && remoteAim?.cue && state.inHand && !anim) shown[0] = remoteAim.cue;
+  for (let n = 0; n < 16; n++) {
+    const p = shown[n]; if (!p) continue;
+    ctx.fillStyle = '#0006'; ctx.beginPath(); ctx.arc(p[0] + 3, p[1] + 4, R, 0, 7); ctx.fill();
+  }
+  for (let n = 0; n < 16; n++) {
+    const p = shown[n]; if (!p) continue;
+    const img = ballSprite(n);
+    ctx.save(); ctx.translate(p[0], p[1]); if (vertical) ctx.rotate(-Math.PI / 2); ctx.drawImage(img, -R, -R, 2*R, 2*R); ctx.restore();
+  }
+  if (!anim && !queue.length && state.winner === null && shown[0]) {
+    if (state.turn === seat) drawAim(shown[0], angle, power, true);
+    else if (remoteAim) drawAim(shown[0], remoteAim.angle, remoteAim.power, false);
+  }
+}
+
+let lastAim = 0, aimTimer;
+function sendAim() {
+  clearTimeout(aimTimer);
+  const go = () => { lastAim = Date.now(); send({type: 'aim', angle, power, cue: cuePos}); };
+  Date.now() - lastAim > 60 ? go() : aimTimer = setTimeout(go, 60);
+}
+let drag = null;
+cv.onpointerdown = e => {
+  if (!myTurn()) return;
+  cv.setPointerCapture(e.pointerId);
+  const p = toTable(e), c = shown[0];
+  drag = state.inHand && Math.hypot(p[0]-c[0], p[1]-c[1]) < R*3 ? 'cue' : 'aim';
+  if (drag === 'aim') { angle = Math.atan2(p[1]-c[1], p[0]-c[0]); sendAim(); }
+};
+cv.onpointermove = e => {
+  if (!drag || !myTurn()) return;
+  const p = toTable(e);
+  if (drag === 'cue') {
+    const x = Math.max(R, Math.min(W - R, p[0])), y = Math.max(R, Math.min(H - R, p[1]));
+    if (shown.every((b, i) => !i || !b || Math.hypot(x-b[0], y-b[1]) >= 2*R)) cuePos = [x, y];
+  } else angle = Math.atan2(p[1]-shown[0][1], p[0]-shown[0][0]);
+  sendAim();
+};
+cv.onpointerup = cv.onpointercancel = () => drag = null;
+for (const [id, d] of [['fineL', -1], ['fineR', 1]]) $(id).onclick = () => { if (myTurn()) { angle += d * .004; sendAim(); } };
+
+const pw = $('power');
+let pulling = false;
+function setPower(v) { power = v; $('fill').style.width = v * 100 + '%'; sendAim(); }
+const pwValue = e => { const r = pw.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left - 12) / (r.width - 24))); };
+pw.onpointerdown = e => { if (!myTurn()) return; pulling = true; pw.setPointerCapture(e.pointerId); setPower(pwValue(e)); };
+pw.onpointermove = e => { if (pulling) setPower(pwValue(e)); };
+pw.onpointerup = e => {
+  if (!pulling) return; pulling = false;
+  if (power > .03 && myTurn()) send({type: 'shoot', angle, power, sx: spin[0], sy: spin[1], cue: cuePos});
+  setPower(0);
+};
+pw.onpointercancel = () => { pulling = false; setPower(0); };
+
+const sp = $('spin'), sg = sp.getContext('2d');
+function drawSpin() {
+  sg.clearRect(0, 0, 96, 96);
+  sg.fillStyle = '#f4f1e8'; sg.beginPath(); sg.arc(48, 48, 46, 0, 7); sg.fill();
+  sg.fillStyle = '#d4251f'; sg.beginPath(); sg.arc(48 + spin[0]*32, 48 - spin[1]*32, 9, 0, 7); sg.fill();
+}
+function setSpin(e) {
+  const r = sp.getBoundingClientRect();
+  let x = ((e.clientX - r.left) / r.width - .5) * 3, y = -((e.clientY - r.top) / r.height - .5) * 3;
+  const d = Math.hypot(x, y); if (d > 1) { x /= d; y /= d; }
+  spin = [x, y]; drawSpin();
+}
+sp.onpointerdown = e => { sp.setPointerCapture(e.pointerId); setSpin(e); };
+sp.onpointermove = e => { if (e.buttons) setSpin(e); };
+drawSpin();
+
+/* ---------- tovush va ovozli suhbat ---------- */
+let ac;
+const audio = () => ac || (ac = new (window.AudioContext || window.webkitAudioContext)());
+addEventListener('pointerdown', () => { audio().resume(); if ($('remote').srcObject) $('remote').play().catch(() => {}); });
+function sound(kind, v) {
+  if (!ac || ac.state !== 'running') return;
+  const [freq, len] = {cue: [900, .07], ball: [2600, .045], rail: [220, .1], pocket: [120, .25]}[kind];
+  const n = Math.floor(ac.sampleRate * len), buf = ac.createBuffer(1, n, ac.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.sin(2*Math.PI*freq*i/ac.sampleRate) * .7 + (Math.random() - .5) * .5) * Math.exp(-6*i/n);
+  const src = ac.createBufferSource(), gain = ac.createGain();
+  src.buffer = buf; gain.gain.value = Math.min(1, .15 + v); src.connect(gain).connect(ac.destination); src.start();
+}
+
+// Avval to'g'ridan-to'g'ri (WebRTC). Ulanmasa ovoz server orqali o'tadi.
+let pc, mic = null, capture, iceQueue = [];
+const sender = () => pc?.getTransceivers()[0]?.sender;
+function newPc() {
+  stopRtc();
+  pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}]});
+  pc.onicecandidate = e => e.candidate && send({type: 'rtc', ice: e.candidate});
+  pc.ontrack = e => { $('remote').srcObject = e.streams[0] || new MediaStream([e.track]); $('remote').play().catch(() => {}); };
+  return pc;
+}
+function stopRtc() { pc?.close(); pc = null; iceQueue = []; }
+async function startRtc() {
+  if (seat !== 0 || !window.RTCPeerConnection) return;
+  const p = newPc();
+  const tr = p.addTransceiver('audio', {direction: 'sendrecv'});
+  if (mic) await tr.sender.replaceTrack(mic.getAudioTracks()[0]);
+  await p.setLocalDescription(await p.createOffer());
+  send({type: 'rtc', sdp: p.localDescription});
+}
+async function onRtc(d) {
+  if (!window.RTCPeerConnection) return;
+  try {
+    if (d.ready) return startRtc();
+    if (d.sdp?.type === 'offer') {
+      const p = newPc();
+      await p.setRemoteDescription(d.sdp);
+      const tr = p.getTransceivers()[0];
+      tr.direction = 'sendrecv';
+      if (mic) await tr.sender.replaceTrack(mic.getAudioTracks()[0]);
+      await p.setLocalDescription(await p.createAnswer());
+      send({type: 'rtc', sdp: p.localDescription});
+    } else if (d.sdp) await pc?.setRemoteDescription(d.sdp);
+    else if (d.ice) { if (pc?.remoteDescription) await pc.addIceCandidate(d.ice); else iceQueue.push(d.ice); return; }
+    if (pc?.remoteDescription) while (iceQueue.length) await pc.addIceCandidate(iceQueue.shift());
+  } catch (e) { console.warn(e); }
+}
+let playAt = 0;
+function playChunk(data) {
+  if (!ac || ac.state !== 'running') return;
+  const pcm = new Int16Array(data), buf = ac.createBuffer(1, pcm.length, 16000), d = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) d[i] = pcm[i] / 32768;
+  const src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
+  if (playAt < ac.currentTime || playAt > ac.currentTime + .6) playAt = ac.currentTime + .08;
+  src.start(playAt); playAt += buf.duration;
+}
+function startCapture() {
+  const src = audio().createMediaStreamSource(mic), node = ac.createScriptProcessor(4096, 1, 1), ratio = ac.sampleRate / 16000;
+  node.onaudioprocess = e => {
+    if (pc?.connectionState === 'connected' || !players[1 - seat]?.online || ws.readyState !== 1) return;
+    const input = e.inputBuffer.getChannelData(0), out = new Int16Array(Math.floor(input.length / ratio));
+    for (let i = 0; i < out.length; i++) out[i] = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)])) * 32767;
+    ws.send(out.buffer);
+  };
+  src.connect(node); node.connect(ac.destination);
+  capture = [src, node];
+}
+$('mic').onclick = async () => {
+  if (mic) {
+    mic.getTracks().forEach(t => t.stop()); mic = null;
+    capture?.forEach(n => n.disconnect()); await sender()?.replaceTrack(null);
+  } else {
+    try { mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}}); }
+    catch { $('msg').textContent = "Mikrofonga ruxsat berilmadi. Havolani brauzerda ochib ko'ring."; return; }
+    await audio().resume();
+    startCapture();
+    await sender()?.replaceTrack(mic.getAudioTracks()[0]);
+  }
+  $('mic').textContent = mic ? '🎤 Mikrofon yoniq' : '🎤 Gaplashish';
+  $('mic').classList.toggle('on', !!mic);
+};
+
+requestAnimationFrame(frame);
+connect();
+</script>
+</body>
+</html>
