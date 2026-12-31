@@ -54,11 +54,13 @@
   <select id="mode" title="O'yin turi"><option value="2">2 kishi</option><option value="3">3 kishi</option><option value="4">4 kishi</option><option value="j">2×2 juft</option></select><button id="switch">2-stol</button><button id="view">🎥 Tepadan</button><button id="mic">🎤 Gaplashish</button><button id="cam">📷 Kamera</button><button id="scan">🙂 Yuz</button>
   <button id="fineL">↺</button><button id="fineR">↻</button>
   <button id="invite">👥 Taklif</button>
+  <button id="bot">🤖 Bot</button><button id="leave">🚪 Chiqish</button>
 </div>
 <div id="overlay"></div>
 <audio id="remote" autoplay playsinline></audio>
 <script type="module">
 import * as THREE from '/three.js';
+import {GLTFLoader} from '/assets/GLTFLoader.js';
 const W = 1000, H = 500, R = 11.25, M = 44;
 const $ = id => document.getElementById(id);
 const tg = window.Telegram && Telegram.WebApp;
@@ -92,6 +94,12 @@ function connect() {
     const d = JSON.parse(e.data);
     if (d.type === 'full') { seat = -2; return overlay('<h2>Bu stol band</h2><p>O\'rin qolmagan. Ichkaridagilar "3 kishi" yoki "4 kishi" turini tanlasa, keyin kirasiz.</p><button class="on" onclick="location.reload()">Qayta urinish</button>'); }
     if (d.mode && d.type !== 'shot') { if (d.mode !== mode) { mode = d.mode; $('mode').value = mode; stopRtc(); if (mode === '2' && othersOnline()) startRtc(); } }
+    if (d.note) toast(d.note);
+    if (d.type === 'left') {  // o'zim chiqdim: hisobni ko'rsatib, qayta ulanmaymiz
+      seat = -2; setClock(d); stopRtc(); ws.close();
+      const b = d.bill && d.bill.id === seenBill ? $('overlay').innerHTML.replace(/<button.*<\/button>/, '') : '';
+      return overlay(`<h2>O'yin to'xtadi</h2>${b}<button class="on" onclick="location.reload()">Qayta kirish</button>`);
+    }
     if (d.type === 'hello') { seat = d.seat; mode = d.mode; $('mode').value = mode; localStorage.setItem(`t-${code}-${tableNo}`, d.token); anim = null; queue = []; apply(d.state); }
     if (d.players) {
       const before = players;
@@ -99,7 +107,7 @@ function connect() {
       if (d.type !== 'shot') score = d.score;
       players.forEach((p, i) => {
         if (i === seat) return;
-        if (p?.online && !before[i]?.online) { if (myScan) send({type: 'face', img: myScan}); if (mode === '2') startRtc(); toast(`${p.name} stolga keldi`); }
+        if (p?.online && (!before[i]?.online || before[i].bot !== p.bot)) { if (myScan) send({type: 'face', img: myScan}); if (mode === '2' && !p.bot) startRtc(); toast(`${p.name} stolga keldi`); }
         if (!p?.online && before[i]?.online) { if (mode === '2') stopRtc(); showFace(i, ''); }
       });
     }
@@ -199,6 +207,7 @@ function ui() {
     : state.winner !== null ? state.message
     : state.message + (state.turn === seat ? ' · Siz urasiz' + how : now?.online ? ` · ${now.name} urmoqda` : ` · ${now?.name || "O'yinchi"} uzilgan`);
   $('power').classList.toggle('off', !myTurn());
+  $('bot').hidden = players.every(p => p?.online);
   paintCorner();
   if (state.winner !== null && !anim && !queue.length && !overlay.current?.includes('id="billok"')) {
     const names = players.filter((p, i) => p && team(i) === state.winner).map(p => p.name).join(' va ');
@@ -207,11 +216,13 @@ function ui() {
     if (overlay.current !== html) { overlay(html); if ($('who')) $('who').textContent = names; $('again').onclick = () => send({type: 'rematch'}); if ($('pay')) $('pay').onclick = stopClock; }
   } else if (overlay.current?.includes('id="again"')) overlay('');
 }
+$('bot').onclick = () => send({type: 'bot'});
+$('leave').onclick = () => confirm("O'yindan chiqasizmi? O'yin va vaqt to'xtaydi.") && send({type: 'leave'});
 $('mode').onchange = () => {
   const v = $('mode').value;
   $('mode').value = mode;
   const size = v === 'j' ? 4 : +v;
-  if (players.some((p, i) => i >= size && p?.online)) return toast("Ortiqcha o'yinchilar stoldan chiqishi kerak");
+  if (players.some((p, i) => i >= size && p?.online && !p.bot)) return toast("Ortiqcha o'yinchilar stoldan chiqishi kerak");
   if (!practice && state && !state.isBreak && state.winner === null && !confirm("O'yin qaytadan boshlansinmi?")) return;
   send({type: 'mode', mode: v});
 };
@@ -399,97 +410,127 @@ const nearLight = new THREE.PointLight('#ffe7b8', 2.4, 1400, 0);
 nearLight.position.set(0, 360, NEAR); scene.add(nearLight);
 
 /* ---------- stol yonidagi o'yinchilar ---------- */
+// odam modellari: Microsoft Rocketbox (MIT), assets/LICENSE-rocketbox.txt
 const FL = FLOOR;  // oyoq tagi
+const TALL = 690;  // bo'yi ≈ 1.75 m
 const mat = (color, roughness = .8) => new THREE.MeshStandardMaterial({color, roughness});
-const SHIRTS = ['#2f6fb3', '#a8382f', '#3d7d4a', '#6b4a9c'];
 const faceCanvas = $('face'), fg = faceCanvas.getContext('2d');
-const HR = 46, ARM = 128, UP = V(0, 1, 0);
+const UP = V(0, 1, 0);
+const gltf = new GLTFLoader(), textures = new THREE.TextureLoader();
 function add(parent, geo, m, x = 0, y = 0, z = 0) {
   const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); o.castShadow = true; parent.add(o); return o;
 }
-// ikki nuqta orasiga torayib boruvchi bo'lak (son, boldir, bilak)
-function limb(parent, r0, r1, m) {
-  const o = add(parent, new THREE.CylinderGeometry(r1, r0, 1, 14), m);
-  o.userData.set = (a, b) => {
-    const d = b.clone().sub(a), len = d.length();
-    o.position.copy(a).addScaledVector(d, .5); o.scale.y = len; o.quaternion.setFromUnitVectors(UP, d.normalize());
-  };
-  return o;
-}
-const ball3 = (parent, r, m, p) => add(parent, new THREE.SphereGeometry(r, 16, 12), m, p.x, p.y, p.z);
-
 function makeFigure(i) {
   const root = new THREE.Group(); root.visible = false; scene.add(root);
-  const skin = mat('#d9a37c', .7), hair = mat('#2a1a10', .9), shirt = mat(SHIRTS[i]), pants = mat('#252c3b'), shoe = mat('#17110e', .45);
-  for (const s of [-1, 1]) {  // oyoqlar
-    const hip = V(s * 27, 345, 0), knee = V(s * 33, 188, 4), ankle = V(s * 36, 32, 0);
-    limb(root, 29, 21, pants).userData.set(hip, knee); ball3(root, 21, pants, knee);
-    limb(root, 21, 14, pants).userData.set(knee, ankle);
-    add(root, new THREE.SphereGeometry(20, 16, 12), shoe, s * 37, 15, 14).scale.set(1, .75, 1.9);
-  }
-  const upper = new THREE.Group(); upper.position.y = 345; upper.rotation.order = 'YXZ'; root.add(upper);
-  const profile = [[0, -18], [46, -8], [50, 8], [43, 55], [45, 95], [57, 140], [66, 175], [60, 198], [32, 214], [0, 218]];
-  add(upper, new THREE.LatheGeometry(profile.map(p => new THREE.Vector2(...p)), 32), shirt).scale.z = .6;
-  add(upper, new THREE.CylinderGeometry(48, 49, 18, 28), mat('#14100d', .5), 0, 6).scale.z = .62;  // kamar
-  add(upper, new THREE.CylinderGeometry(19, 23, 46, 16), skin, 0, 232);
-  const head = new THREE.Group(); head.position.y = 290; head.scale.set(.9, 1.14, .96); upper.add(head);
-  add(head, new THREE.SphereGeometry(HR, 32, 24), skin);
-  const jaw = add(head, new THREE.SphereGeometry(HR * .72, 24, 16), skin, 0, -16, 8);
-  add(head, new THREE.SphereGeometry(HR + 3, 32, 16, 0, Math.PI * 2, 0, 1.2), hair).rotation.x = -.72;
-  for (const s of [-1, 1]) add(head, new THREE.SphereGeometry(11, 12, 10), skin, s * HR, -2, -2).scale.set(.45, 1.2, .8);
-  const nose = add(head, new THREE.ConeGeometry(7, 20, 10), skin, 0, -6, HR + 2); nose.rotation.x = -.25;
-  const canvas = document.createElement('canvas'); canvas.width = canvas.height = 256;
-  const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace;
-  const geo = new THREE.SphereGeometry(HR + 4, 40, 32, Math.PI / 2 - 1.15, 2.3, .5, 2.1);
-  const pos = geo.attributes.position, uv = geo.attributes.uv;
-  for (let k = 0; k < pos.count; k++) uv.setXY(k, .5 + pos.getX(k) / (HR * 1.9), .5 + pos.getY(k) / (HR * 1.9));
-  head.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({map: tex, transparent: true, color: '#e8e0da'})));
-  const arms = [-1, 1].map(s => {  // -1 o'ng qo'l, 1 chap qo'l
-    const shoulder = V(s * 66, 184, 0);
-    ball3(upper, 23, shirt, shoulder);
-    const top = limb(upper, 19, 14, shirt), low = limb(upper, 14, 9, skin), elbow = add(upper, new THREE.SphereGeometry(14, 14, 10), shirt);
-    const hand = new THREE.Group(); upper.add(hand);
-    add(hand, new THREE.SphereGeometry(13, 14, 10), skin, 0, -6).scale.set(.75, 1.25, 1);
-    add(hand, new THREE.CapsuleGeometry(4, 13, 4, 8), skin, -s * 9, -4, 5).rotation.z = -s * .6;  // bosh barmoq
-    return {side: s, shoulder, reach(target) {
-      const dir = target.clone().sub(shoulder), d = Math.max(60, Math.min(ARM * 2 - 1, dir.length())); dir.normalize();
-      const pole = V(s * .9, -.5, -.8); pole.addScaledVector(dir, -pole.dot(dir)).normalize();
-      const mid = shoulder.clone().addScaledVector(dir, d / 2).addScaledVector(pole, Math.sqrt(ARM * ARM - d * d / 4));
-      const end = shoulder.clone().addScaledVector(dir, d);
-      top.userData.set(shoulder, mid); low.userData.set(mid, end); elbow.position.copy(mid);
-      hand.position.copy(end); hand.quaternion.setFromUnitVectors(V(0, -1, 0), end.clone().sub(mid).normalize());
-    }};
-  });
   const stick = add(root, new THREE.CylinderGeometry(3, 7, 560, 10), mat('#dcae6c', .4), -112, 282, 46);
+  const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1024;
+  const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.flipY = false; tex.anisotropy = 8;
   const tagCanvas = document.createElement('canvas'); tagCanvas.width = 320; tagCanvas.height = 72;
   const tagTex = new THREE.CanvasTexture(tagCanvas); tagTex.colorSpace = THREE.SRGBColorSpace;
   const tag = new THREE.Sprite(new THREE.SpriteMaterial({map: tagTex, transparent: true, depthTest: false}));
   tag.scale.set(170, 38, 1); tag.position.y = 752; root.add(tag);
-  return {root, upper, head, arms, stick, nose, jaw, skin, hair, canvas, tex, tagCanvas, tagTex, name: null, face: null, data: '', spot: null, lean: 0};
+  return {i, root, stick, tag, canvas, tex, tagCanvas, tagTex, head: null, bones: null, name: null, face: null, data: '', spot: null, lean: 0, loading: false};
+}
+
+// model faqat shu o'rindagi odam kelganda yuklanadi
+function loadModel(f) {
+  if (f.loading) return;
+  f.loading = true;
+  const url = `/assets/p${f.i}`;
+  const map = file => { const t = textures.load(file); t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = 8; return t; };
+  const head = new Image(); head.onload = () => { f.head = head; paintHead(f); }; head.src = url + '_head.jpg';
+  gltf.load(url + '.glb', g => {
+    const model = g.scene, bones = {}, rest = [];
+    model.traverse(o => {
+      if (o.name.startsWith('Bip01')) { bones[o.name.replace(/^Bip01_?/, '').replaceAll('_', '')] = o; rest.push([o, o.quaternion.clone()]); }
+      if (o.isMesh) {
+        o.castShadow = true; o.frustumCulled = false;
+        const kind = o.material.name.split('_')[1];
+        o.material = kind === 'head' ? new THREE.MeshStandardMaterial({map: f.tex, roughness: .65})
+          : kind === 'opacity' ? new THREE.MeshStandardMaterial({map: map(url + '_alpha.png'), roughness: .8, alphaTest: .45, side: THREE.DoubleSide})
+          : new THREE.MeshStandardMaterial({map: map(url + '_body.jpg'), roughness: .8});
+      }
+    });
+    f.root.add(model);
+    // bo'yini va oyoq tagini moslaymiz (suyaklar bo'yicha)
+    const y = name => bones[name].getWorldPosition(V(0, 0, 0)).y - f.root.position.y;
+    f.root.updateMatrixWorld(true);
+    const low = y('LToe0'), scale = TALL * .9 / (y('Head') - low);
+    model.scale.multiplyScalar(scale);
+    f.root.updateMatrixWorld(true);
+    model.position.y -= y('LToe0') - 14;
+    f.bones = bones; f.rest = rest; f.model = model;
+  });
+}
+
+const wq = o => o.getWorldQuaternion(new THREE.Quaternion());
+const wp = o => o.getWorldPosition(V(0, 0, 0));
+// suyakni dunyo koordinatasida buradi
+function turnBone(bone, delta) {
+  bone.quaternion.copy(wq(bone.parent).invert().multiply(delta.multiply(wq(bone))));
+  bone.updateMatrixWorld(true);
+}
+const aimBone = (bone, child, dir) => turnBone(bone, new THREE.Quaternion().setFromUnitVectors(wp(child).sub(wp(bone)).normalize(), dir.clone().normalize()));
+// yelka va tirsakni kaft nishonga yetadigan qilib bukadi
+function reach(f, s, target, pole) {
+  const upper = f.bones[s + 'UpperArm'], fore = f.bones[s + 'Forearm'], hand = f.bones[s + 'Hand'];
+  const a = wp(upper), l1 = a.distanceTo(wp(fore)), l2 = wp(fore).distanceTo(wp(hand));
+  const dir = target.clone().sub(a), d = Math.max(Math.abs(l1 - l2) + 1, Math.min((l1 + l2) * .995, dir.length())); dir.normalize();
+  const side = pole.clone().addScaledVector(dir, -pole.dot(dir)).normalize();
+  const x = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+  const elbow = a.clone().addScaledVector(dir, x).addScaledVector(side, Math.sqrt(Math.max(0, l1 * l1 - x * x)));
+  aimBone(upper, fore, elbow.clone().sub(a));
+  aimBone(fore, hand, a.clone().addScaledVector(dir, d).sub(wp(fore)));
+}
+// barmoqlarni tayoqni ushlagandek bukadi
+function curl(f, s, amount) {
+  const hand = f.bones[s + 'Hand'], knuckle = f.bones[s + 'Finger2'], tip = f.bones[s + 'Finger21'];
+  if (!knuckle || !tip) return;
+  const along = wp(knuckle).sub(wp(hand)).normalize();
+  const across = wp(f.bones[s + 'Finger1']).sub(wp(f.bones[s + 'Finger4'])).normalize();
+  const palm = V(0, 0, 0).crossVectors(along, across).multiplyScalar(s === 'L' ? 1 : -1);
+  const axis = V(0, 0, 0).crossVectors(along, palm).normalize();
+  for (let n = 1; n <= 4; n++) for (const [k, part] of [['', 1], ['1', 1], ['2', .7]]) {
+    const b = f.bones[s + 'Finger' + n + k];
+    if (b) turnBone(b, new THREE.Quaternion().setFromAxisAngle(axis, amount * part));
+  }
+}
+// tana holati har kadrda boshidan hisoblanadi
+function pose(f, shooting, at, breath) {
+  for (const [b, q] of f.rest) b.quaternion.copy(q);
+  f.root.updateMatrixWorld(true);
+  const dir = (x, y, z) => V(x, y, z).applyQuaternion(f.root.quaternion);
+  const world = (x, y, z) => dir(x, y, z).add(f.root.position);
+  const lean = (name, angle) => turnBone(f.bones[name], new THREE.Quaternion().setFromAxisAngle(dir(1, 0, 0), angle));
+  lean('Spine', f.lean * .55 + breath * .006); lean('Spine1', f.lean * .3); lean('Spine2', f.lean * .2);
+  lean('Neck', -f.lean * .35); lean('Head', -f.lean * .4);  // boshi sharga qaraydi
+  if (shooting) {
+    reach(f, 'L', at(Math.max(90, f.far - 250)), dir(1, -1, 0));
+    reach(f, 'R', at(Math.max(220, f.far - 60)), dir(-1, .4, -1));
+    curl(f, 'L', .35); curl(f, 'R', .9);
+  } else {
+    reach(f, 'R', world(-108, 385, 40), dir(-1, -.3, -.7));
+    reach(f, 'L', world(100, 300, 5), dir(.5, 0, -1));
+    curl(f, 'R', 1); curl(f, 'L', .25);
+  }
 }
 const figs = [0, 1, 2, 3].map(makeFigure);
 let faces = ['', '', '', ''];
 
+// model boshi ustiga skaner qilingan yuz yumshoq chegara bilan tushiriladi
+const patch = document.createElement('canvas'); patch.width = patch.height = 390;
 function paintHead(f) {
-  const g = f.canvas.getContext('2d', {willReadFrequently: true});
-  g.clearRect(0, 0, 256, 256); g.globalCompositeOperation = 'source-over';
-  f.nose.visible = !f.face;
-  if (!f.face) {  // skaner qilinmagan: oddiy yuz
-    f.skin.color.set('#d9a37c'); f.hair.color.set('#2a1a10');
-    for (const x of [94, 162]) {
-      g.fillStyle = '#f2ebe4'; g.beginPath(); g.ellipse(x, 116, 15, 8, 0, 0, 7); g.fill();
-      g.fillStyle = '#2a1a10'; g.beginPath(); g.arc(x, 116, 6.5, 0, 7); g.fill();
-      g.strokeStyle = '#3a2416'; g.lineWidth = 6; g.beginPath(); g.moveTo(x - 17, 101); g.quadraticCurveTo(x, 92, x + 17, 101); g.stroke();
-    }
-    g.strokeStyle = '#8c4a3c'; g.lineWidth = 7; g.lineCap = 'round'; g.beginPath(); g.moveTo(106, 176); g.quadraticCurveTo(128, 185, 150, 176); g.stroke();
-  } else {
-    g.drawImage(f.face, 0, 0, 256, 256);
-    const mean = (x, y) => { const d = g.getImageData(x - 8, y - 8, 16, 16).data, c = [0, 0, 0]; for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) c[k] += d[i + k] / 256; return `rgb(${c.map(Math.round)})`; };
-    f.skin.color.setStyle(mean(128, 150)); f.hair.color.setStyle(mean(128, 22));
-    g.globalCompositeOperation = 'destination-in';
-    g.save(); g.translate(128, 132); g.scale(.82, 1);
-    const fade = g.createRadialGradient(0, 0, 80, 0, 0, 122); fade.addColorStop(0, '#000'); fade.addColorStop(1, '#0000');
-    g.fillStyle = fade; g.fillRect(-200, -200, 400, 400); g.restore(); g.globalCompositeOperation = 'source-over';
+  if (!f.head) return;
+  const g = f.canvas.getContext('2d');
+  g.drawImage(f.head, 0, 0, 1024, 1024);
+  if (f.face) {
+    const p = patch.getContext('2d');
+    p.globalCompositeOperation = 'source-over'; p.clearRect(0, 0, 390, 390); p.drawImage(f.face, 0, 0, 390, 390);
+    p.globalCompositeOperation = 'destination-in';
+    p.save(); p.translate(195, 212); p.scale(.84, 1);
+    const fade = p.createRadialGradient(0, 0, 90, 0, 0, 142); fade.addColorStop(0, '#000'); fade.addColorStop(1, '#0000');
+    p.fillStyle = fade; p.fillRect(-300, -300, 600, 600); p.restore();
+    g.drawImage(patch, 320, 130);
   }
   f.tex.needsUpdate = true;
 }
@@ -511,7 +552,6 @@ function showFace(i, data) {
   if (!data.startsWith('data:image/jpeg;base64,')) return;
   const img = new Image(); img.onload = () => { if (f.data !== data) return; f.face = img; paintHead(f); paintCorner(); }; img.src = data;
 }
-figs.forEach(paintHead);
 
 // stul: o'yindan chiqqan odamning sharlari shu yerda turadi
 const chair = new THREE.Group(); chair.position.set(690, FLOOR, 440); chair.rotation.y = -2.2; chair.visible = false; scene.add(chair);
@@ -548,6 +588,7 @@ function placeFigures(dt) {
   figs.forEach((f, i) => {
     f.root.visible = here[i];
     if (!here[i]) { f.spot = null; return; }
+    loadModel(f);
     const label = players[i].name + (i === out ? ' · chiqdi' : '');
     if (label !== f.name) {
       f.name = label;
@@ -572,22 +613,17 @@ function placeFigures(dt) {
     f.root.rotation.y = Math.atan2(look[0] - p.x, look[1] - p.z);
     f.lean += ((shooting ? .8 : 0) - f.lean) * k;
     const breath = Math.sin(performance.now() / 700 + i) * 1.5;
-    f.upper.position.y = 345 + breath - f.lean * 28;
-    f.upper.rotation.x = f.lean;
-    f.head.rotation.x = -f.lean * .75;  // boshi stolga emas, sharga qaraydi
     f.stick.visible = !shooting;
-    f.root.children.at(-1).position.y = 752 - f.lean * 200;  // ism yorlig'i
+    f.tag.position.y = 800 - f.lean * 110;
     f.root.updateMatrixWorld(true);
-    const [right, left] = f.arms;
+    if (!f.bones) return;
+    let at = null;
     if (shooting && cue.visible) {
-      cue.updateMatrixWorld(true);
       // sharga uzoqdan turib urganda tayoq uzunroq: dastasi qo'liga yetadi
       cue.scale.x = Math.max(1, (f.far - 20) / 390); cue.updateMatrixWorld(true);
-      const at = d => f.upper.worldToLocal(cue.localToWorld(V(-d / cue.scale.x, 0, 0)));
-      left.reach(at(Math.max(90, f.far - 250))); right.reach(at(Math.max(220, f.far - 60)));
-    } else {
-      right.reach(V(-108, 40 - breath, 46)); left.reach(V(86, -38, 8));
+      at = d => cue.localToWorld(V(-d / cue.scale.x, 0, 0));
     }
+    pose(f, !!at, at, breath);
   });
 }
 
