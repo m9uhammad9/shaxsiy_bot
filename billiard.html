@@ -1,0 +1,684 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Bilyardxona</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;overflow:hidden;background:#0e1116;color:#eef1f5;font:14px system-ui,sans-serif}
+  body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0}
+  .player{flex:1;min-width:0;border:2px solid #2a313c;border-radius:12px;padding:6px 10px}
+  .player.turn{border-color:#f5c542;background:#2a2512}
+  .player b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .player small{color:#9aa4b2;display:block;min-height:17px}
+  .dots{display:flex;gap:3px;min-height:12px;margin-top:3px}
+  .dots i{width:11px;height:11px;border-radius:50%}
+  #score{font-size:20px;font-weight:700}
+  #clockRow{justify-content:center;flex-wrap:nowrap;padding:0;min-height:36px;font-variant-numeric:tabular-nums}
+  #msg{text-align:center;min-height:20px;color:#f5c542}
+  #stage{flex:1;min-height:0;position:relative}
+  canvas#table{position:absolute;inset:0;width:100%;height:100%;touch-action:none;border-radius:12px}
+  button{border:0;border-radius:10px;background:#2a313c;color:inherit;font:inherit;padding:10px 12px}
+  @media (max-width:520px){button{padding:9px 8px;font-size:13px}.row{gap:5px}}
+  button.on{background:#1f8f4e}
+  #power{flex:1;height:48px;border-radius:24px;background:#2a313c;position:relative;overflow:hidden;touch-action:none}
+  #fill{position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,#2ecc71,#f1c40f,#e74c3c);background-size:100vw}
+  #power span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-shadow:0 1px 3px #000}
+  #power.off{opacity:.4}
+  #spin{width:48px;height:48px;touch-action:none}
+  #overlay{position:fixed;inset:0;background:#000b;display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;z-index:2}
+  #overlay h2{font-size:24px}
+  input{width:min(90vw,340px);padding:10px;border-radius:8px;border:1px solid #444;background:#161b22;color:#fff;-webkit-user-select:text;user-select:text}
+</style>
+</head>
+<body>
+<div class="row">
+  <div class="player" id="p0"><b></b><small></small><div class="dots"></div></div>
+  <div id="score">0 : 0</div>
+  <div class="player" id="p1"><b></b><small></small><div class="dots"></div></div>
+</div>
+<div class="row" id="clockRow"><div id="clock"></div><button id="stop" hidden>🧾 Hisob</button></div>
+<div id="msg"></div>
+<div id="stage"><canvas id="table"></canvas></div>
+<div class="row">
+  <canvas id="spin" width="96" height="96" title="Aylantirish"></canvas>
+  <div id="power"><div id="fill"></div><span>Kuch: torting va qo'yib yuboring →</span></div>
+</div>
+<div class="row" style="justify-content:center">
+  <button id="switch">2-stol</button><button id="view">🎥 Tepadan</button><button id="mic">🎤 Gaplashish</button>
+  <button id="fineL">↺</button><button id="fineR">↻</button>
+  <button id="invite">👥 Taklif</button>
+</div>
+<div id="overlay"></div>
+<audio id="remote" autoplay playsinline></audio>
+<script type="module">
+import * as THREE from '/three.js';
+const W = 1000, H = 500, R = 11.25, M = 44;
+const COLORS = ['#f4f1e8','#f2c200','#1c4fbd','#d4251f','#5b2a8c','#ec6a12','#127a43','#7c1520','#151515'];
+const colorOf = n => COLORS[n > 8 ? n - 8 : n];
+const $ = id => document.getElementById(id);
+const tg = window.Telegram && Telegram.WebApp;
+if (tg && tg.initData) { tg.ready(); tg.expand(); tg.disableVerticalSwipes && tg.disableVerticalSwipes(); }
+
+const params = new URLSearchParams(location.search);
+let code = params.get('room');
+if (!code) {
+  code = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => (b % 36).toString(36)).join('');
+  history.replaceState(null, '', `?room=${code}&stol=${params.get('stol') || 1}`);
+}
+const tableNo = params.get('stol') === '2' ? 2 : 1;
+const myName = (tg && tg.initDataUnsafe?.user?.first_name) || params.get('name') || '';
+
+let ws, seat = -1, state, players = [null, null], score = [0, 0];
+let angle = 0, power = 0, spin = [0, 0], cuePos = null, remoteAim = null;
+let anim = null, queue = [], otherTable = null;
+let shown = Array(16).fill(null);
+
+/* ---------- ulanish ---------- */
+function connect() {
+  const token = localStorage.getItem(`t-${code}-${tableNo}`) || '';
+  const q = new URLSearchParams({room: code, stol: tableNo, token, name: myName});
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?${q}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = e => {
+    if (typeof e.data !== 'string') return playChunk(e.data);
+    const d = JSON.parse(e.data);
+    if (d.type === 'full') { seat = -2; return overlay('<h2>Bu stol band</h2><p>Ikki o\'yinchi allaqachon o\'ynayapti.</p>'); }
+    if (d.type === 'hello') { seat = d.seat; localStorage.setItem(`t-${code}-${tableNo}`, d.token); anim = null; queue = []; apply(d.state); }
+    if (d.players) {
+      const before = players[1 - seat]?.online;
+      players = d.players;
+      const now = players[1 - seat]?.online;
+      if (d.type !== 'shot') score = d.score;
+      if (now && !before) startRtc();
+      if (!now && before) stopRtc();
+    }
+    if (d.type === 'shot') { queue.push(d); }
+    if (d.type === 'new') { apply(d.state); }
+    if (d.type === 'aim') remoteAim = d;
+    if (d.type === 'rtc') onRtc(d);
+    if (d.price) setClock(d);
+    if (d.type === 'other') otherTable = d;
+    if (d.type === 'other' || d.type === 'hello') { const o = d.type === 'hello' ? d.other : d; showOther(o?.balls || rackPreview()); $('switch').textContent = `${3 - tableNo}-stol` + (o?.online ? ` (${o.online} kishi)` : ''); }
+    ui();
+  };
+  ws.onclose = () => { if (seat !== -2) { $('msg').textContent = 'Aloqa uzildi, qayta ulanmoqda…'; players = [null, null]; stopRtc(); setTimeout(connect, 1500); } };
+}
+const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+
+function apply(s) {
+  state = s; remoteAim = null;
+  shown = s.balls.map(p => p && p.slice());
+  cuePos = null; spin = [0, 0]; drawSpin();
+  // oq shardan eng yaqin nishonga qarab turamiz
+  const c = shown[0];
+  let best = null;
+  shown.forEach((p, i) => { if (i && p && targetable(i)) { const d = Math.hypot(p[0]-c[0], p[1]-c[1]); if (!best || d < best[0]) best = [d, p]; } });
+  if (best) angle = s.isBreak ? 0 : Math.atan2(best[1][1]-c[1], best[1][0]-c[0]);
+}
+const groupOf = n => n < 8 ? 'solid' : n > 8 ? 'stripe' : 'eight';
+function targetable(n) {
+  const g = state.groups[state.turn];
+  if (!g) return n !== 8;
+  return shown.some((p, i) => i && p && groupOf(i) === g) ? groupOf(n) === g : n === 8;
+}
+const myTurn = () => state && !anim && !queue.length && state.winner === null && state.turn === seat && players[1 - seat]?.online;
+
+/* ---------- interfeys ---------- */
+function overlay(html) { $('overlay').innerHTML = html; $('overlay').style.display = html ? 'flex' : 'none'; overlay.current = html; }
+function inviteLink() { return `${location.origin}/?room=${code}&stol=${tableNo}`; }
+function showInvite() {
+  overlay(`<h2>Do'stingizni chaqiring</h2><p>Shu havolani unga yuboring:</p>
+    <input readonly value="${inviteLink()}">
+    <button class="on" id="share">Telegramda yuborish</button><button id="copy">Nusxa olish</button><button id="close">Yopish</button>`);
+  $('share').onclick = () => {
+    const u = 'https://t.me/share/url?url=' + encodeURIComponent(inviteLink()) + '&text=' + encodeURIComponent("Bilyard o'ynaymizmi?");
+    tg && tg.initData ? tg.openTelegramLink(u) : window.open(u, '_blank');
+  };
+  $('copy').onclick = () => navigator.clipboard.writeText(inviteLink()).then(() => $('copy').textContent = 'Nusxa olindi ✓');
+  $('close').onclick = () => overlay('');
+}
+$('invite').onclick = showInvite;
+
+/* ---------- vaqt va hisob ---------- */
+let clock = null, price = 40000, seenBill = null;
+const som = n => String(n).replace(/\B(?=(\d{3})+$)/g, ' ') + " so'm";
+const span = s => [s / 3600, s / 60 % 60, s % 60].map(v => String(Math.floor(v)).padStart(2, '0')).join(':');
+function tick() {
+  const s = clock && (Date.now() - clock.since) / 1000;
+  $('clock').textContent = clock ? `⏱ ${clock.start} da boshlandi · ${span(s)} · ${som(Math.round(price * s / 360000) * 100)}` : `⏱ 1 soat: ${som(price)}`;
+  $('stop').hidden = !clock;
+}
+setInterval(tick, 1000);
+function setClock(d) {
+  price = d.price;
+  clock = d.clock && {start: d.clock.start, since: Date.now() - d.clock.elapsed * 1000};
+  tick();
+  const b = d.bill;
+  if (!b || b.id === seenBill) return;
+  seenBill = b.id;
+  if (d.type === 'hello' && d.clock) return;  // eski chek, yangi vaqt ketyapti
+  const h = Math.floor(b.seconds / 3600), m = Math.floor(b.seconds / 60) % 60;
+  overlay(`<h2>🧾 Hisob</h2><p>Boshlandi: ${b.start}<br>Tugadi: ${b.end}<br>O'ynaldi: ${h} soat ${m} daqiqa ${b.seconds % 60} soniya<br>1 soat: ${som(b.price)}</p>
+    <h2>${som(b.total)}</h2><button class="on" id="billok">Yopish</button>`);
+  $('billok').onclick = () => { overlay(''); ui(); };
+}
+const stopClock = () => confirm("Vaqtni to'xtatib, hisob chiqarilsinmi?") && send({type: 'stop'});
+$('stop').onclick = stopClock;
+tick();
+$('switch').textContent = `${3 - tableNo}-stol`;
+$('switch').onclick = () => location.search = new URLSearchParams({room: code, stol: 3 - tableNo, ...(myName && {name: myName})});
+
+function ui() {
+  if (!state) return;
+  for (const i of [0, 1]) {
+    const el = $('p' + i), p = players[i];
+    el.classList.toggle('turn', state.winner === null && state.turn === i);
+    el.querySelector('b').textContent = p ? p.name + (i === seat ? ' (siz)' : '') : "Do'st kutilmoqda";
+    const g = state.groups[i];
+    el.querySelector('small').textContent = p && !p.online ? 'uzilgan' : g ? (g === 'solid' ? 'Butun sharlar' : "Yo'l-yo'l sharlar") : 'Guruh ochiq';
+    const dots = el.querySelector('.dots'); dots.innerHTML = '';
+    if (g) shown.forEach((b, n) => { if (n && b && groupOf(n) === g) { const d = document.createElement('i'); d.style.background = n > 8 ? `linear-gradient(#fff 25%,${colorOf(n)} 25% 75%,#fff 75%)` : colorOf(n); dots.append(d); } });
+  }
+  $('score').textContent = score[0] + ' : ' + score[1];
+  const other = players[1 - seat];
+  $('msg').textContent = !other?.online ? "Do'stingiz ulanishini kutyapmiz"
+    : anim ? '' : state.message + (state.winner === null ? (state.turn === seat ? ' · Siz urasiz' + (state.inHand ? " (oq sharni ko'chirsa bo'ladi)" : '') : ' · Raqib urmoqda') : '');
+  $('power').classList.toggle('off', !myTurn());
+  if (state.winner !== null && !anim && !queue.length && !overlay.current?.includes('id="billok"')) {
+    const html = `<h2>${state.winner === seat ? 'Siz yutdingiz 🏆' : 'Raqib yutdi'}</h2><p>${state.message}</p><button class="on" id="again">Yana o'ynash</button>${clock ? '<button id="pay">🧾 Hisob</button>' : ''}`;
+    if (overlay.current !== html) { overlay(html); $('again').onclick = () => send({type: 'rematch'}); if ($('pay')) $('pay').onclick = stopClock; }
+  } else if (overlay.current?.includes('id="again"')) overlay('');
+}
+
+/* ---------- 3D sahna ---------- */
+const cv = $('table');
+let renderer;
+try { renderer = new THREE.WebGLRenderer({canvas: cv, antialias: true}); }
+catch (e) { overlay("<h2>3D ochilmadi</h2><p>Havolani Chrome yoki Safari brauzerida oching.</p>"); throw e; }
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#0e1116');
+const camera = new THREE.PerspectiveCamera(48, 1, 5, 8000);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const world = (p, h = R) => V(p[0] - W/2, h, p[1] - H/2);
+
+scene.add(new THREE.HemisphereLight('#dfe8ff', '#2a1a10', 1.1));
+for (const x of [-260, 260]) {
+  const lamp = new THREE.SpotLight('#fff2d6', 2.6, 0, .95, .55, 0);
+  lamp.position.set(x, 620, 60); lamp.target.position.set(x * .8, 0, 0);
+  lamp.castShadow = true; lamp.shadow.mapSize.set(1024, 1024);
+  lamp.shadow.camera.near = 200; lamp.shadow.camera.far = 1000; lamp.shadow.bias = -.0004; lamp.shadow.radius = 4;
+  scene.add(lamp, lamp.target);
+}
+
+function noise(base, spread, count) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = base; g.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < count; i++) { g.fillStyle = `rgba(${Math.random() < .5 ? '0,0,0' : '255,255,255'},${Math.random() * spread})`; g.fillRect(Math.random()*256, Math.random()*256, 1.5, 1.5); }
+  return c;
+}
+function texture(c, repeat) {
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat, repeat); t.anisotropy = 8;
+  return t;
+}
+const woodCanvas = noise('#5a2f14', .08, 2500);
+{ const g = woodCanvas.getContext('2d'); for (let i = 0; i < 70; i++) { g.strokeStyle = `rgba(20,8,2,${Math.random()*.35})`; g.lineWidth = Math.random()*3; const y = Math.random()*256; g.beginPath(); g.moveTo(0, y); g.bezierCurveTo(80, y + 6, 170, y - 6, 256, y); g.stroke(); } }
+const felt = new THREE.MeshStandardMaterial({map: texture(noise('#10744a', .12, 14000), 1/128), roughness: .95});
+const cushionMat = new THREE.MeshStandardMaterial({color: '#0c6440', roughness: .9});
+const wood = new THREE.MeshStandardMaterial({map: texture(woodCanvas, 1/300), roughness: .38, metalness: .05});
+const brass = new THREE.MeshStandardMaterial({color: '#c9992f', roughness: .3, metalness: .85});
+const black = new THREE.MeshBasicMaterial({color: '#030303'});
+
+const tableGroup = new THREE.Group(); scene.add(tableGroup);
+function mesh(geo, mat, x = 0, y = 0, z = 0, cast = false) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = cast; m.receiveShadow = true; tableGroup.add(m); return m;
+}
+// shakllar stol koordinatasida chiziladi (x, y), keyin yotqiziladi
+function slab(shape, depth, top, mat, bevel = 0) {
+  const geo = new THREE.ExtrudeGeometry(shape, {depth, bevelEnabled: !!bevel, bevelSize: bevel, bevelThickness: bevel, bevelOffset: -bevel, bevelSegments: 2, curveSegments: 24});
+  geo.rotateX(Math.PI / 2); geo.translate(-W/2, top - bevel, -H/2);
+  return mesh(geo, mat, 0, 0, 0, true);
+}
+const poly = pts => new THREE.Shape(pts.map(p => new THREE.Vector2(...p)));
+const rect = (C, x0, y0, x1, y1) => { const s = new C(); s.moveTo(x0, y0); s.lineTo(x1, y0); s.lineTo(x1, y1); s.lineTo(x0, y1); s.closePath(); return s; };
+const HOLES = [[-7,-7,24],[500,-15,20],[1007,-7,24],[-7,507,24],[500,515,20],[1007,507,24]];
+
+const bed = rect(THREE.Shape, -40, -40, W + 40, H + 40);
+for (const [x, y, r] of HOLES) { const h = new THREE.Path(); h.absarc(x, y, r, 0, Math.PI * 2, true); bed.holes.push(h); }
+slab(bed, 14, 0, felt);
+for (const [x, y, r] of HOLES) {
+  mesh(new THREE.CylinderGeometry(r, r * .8, 40, 32, 1, true), new THREE.MeshBasicMaterial({color: '#0b0b0b', side: THREE.BackSide}), x - W/2, -20, y - H/2);
+  const floor = mesh(new THREE.CircleGeometry(r, 32), black, x - W/2, -38, y - H/2); floor.rotation.x = -Math.PI / 2;
+  const ring = mesh(new THREE.TorusGeometry(r + 1, 2.5, 10, 40), brass, x - W/2, 1, y - H/2); ring.rotation.x = Math.PI / 2;
+}
+for (const [y, o] of [[0, -1], [H, 1]]) {
+  slab(poly([[30, y], [479, y], [485, y + o*18], [485, y + o*36], [18, y + o*36], [12, y + o*18]]), 18, 18, cushionMat, 2);
+  slab(poly([[521, y], [970, y], [988, y + o*18], [982, y + o*36], [515, y + o*36], [515, y + o*18]]), 18, 18, cushionMat, 2);
+}
+for (const [x, o] of [[0, -1], [W, 1]]) slab(poly([[x, 30], [x, 470], [x + o*18, 488], [x + o*36, 482], [x + o*36, 18], [x + o*18, 12]]), 18, 18, cushionMat, 2);
+const frameShape = rect(THREE.Shape, -82, -82, W + 82, H + 82);
+frameShape.holes.push(rect(THREE.Path, -36, -36, W + 36, H + 36));
+slab(frameShape, 62, 23, wood, 6);
+const diamond = new THREE.MeshStandardMaterial({color: '#f0e6c8', roughness: .4});
+for (let i = 1; i < 8; i++) if (i !== 4) for (const y of [-59, H + 59]) mesh(new THREE.CylinderGeometry(4, 4, 1, 4), diamond, i*W/8 - W/2, 23.4, y - H/2);
+for (let i = 1; i < 4; i++) for (const x of [-59, W + 59]) mesh(new THREE.CylinderGeometry(4, 4, 1, 4), diamond, x - W/2, 23.4, i*H/4 - H/2);
+mesh(new THREE.BoxGeometry(1.5, .2, H), new THREE.MeshBasicMaterial({color: '#7fb89c'}), -W/4, .15, 0);
+for (const x of [-500, 500]) for (const z of [-250, 250]) mesh(new THREE.CylinderGeometry(32, 22, 300, 20), wood, x, -189, z, true);
+/* ---------- sharlar ---------- */
+function ballTexture(n) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = n > 8 || !n ? '#f4f1e8' : colorOf(n); g.fillRect(0, 0, 512, 256);
+  if (n > 8) { g.fillStyle = colorOf(n); g.fillRect(0, 62, 512, 132); }
+  for (const x of [128, 384]) {
+    if (n) {
+      g.fillStyle = '#f4f1e8'; g.beginPath(); g.arc(x, 128, 44, 0, 7); g.fill();
+      g.fillStyle = '#111'; g.font = 'bold 52px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(n, x, 131);
+    } else { g.fillStyle = '#c81e1e'; g.beginPath(); g.arc(x, 128, 11, 0, 7); g.fill(); }
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+const sphere = new THREE.SphereGeometry(R, 40, 28);
+const balls = Array.from({length: 16}, (_, n) => {
+  const m = mesh(sphere, new THREE.MeshPhongMaterial({map: ballTexture(n), shininess: 90, specular: '#666'}), 0, R, 0, true);
+  m.rotation.set(Math.PI / 2 - .5, 0, 0); m.visible = false; return m;
+});
+function rotate(n, dx, dy) {
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-3 || d > 80) return;
+  balls[n].rotateOnWorldAxis(V(dy / d, 0, -dx / d), d / R);
+}
+
+/* ---------- zal va qo'shni stol ---------- */
+const NEAR = tableNo === 1 ? 950 : -950;  // qo'shni stol qaysi tomonda
+const neighbor = tableGroup.clone(); neighbor.position.z = NEAR; scene.add(neighbor);
+const otherBalls = balls.map(b => { const m = b.clone(); m.position.set(0, R, 0); neighbor.add(m); return m; });
+function showOther(list) {
+  otherBalls.forEach((m, n) => { m.visible = !list || !!list[n]; if (list?.[n]) m.position.copy(world(list[n])); });
+}
+function rackPreview() {
+  const list = Array(16).fill(null); list[0] = [250, 250];
+  let n = 1;
+  for (let row = 0; row < 5; row++) for (let k = 0; k <= row; k++) list[n++] = [750 + row * 19.6, 250 + (k - row / 2) * 22.6];
+  return list;
+}
+showOther(rackPreview());
+
+const flat = (w, h, d, color, x, y, z, parent = scene, mat) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat || new THREE.MeshStandardMaterial({color, roughness: .6}));
+  m.position.set(x, y, z); parent.add(m); return m;
+};
+function canvasTex(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'));
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+const planks = canvasTex(512, 512, g => {
+  for (let row = 0; row < 8; row++) for (let x = -(row * 97 % 256); x < 512; x += 256) {
+    g.fillStyle = `hsl(26, 45%, ${17 + Math.random() * 9}%)`; g.fillRect(x, row * 64, 254, 62);
+    for (let i = 0; i < 9; i++) { g.fillStyle = '#0002'; g.fillRect(x, row * 64 + Math.random() * 60, 254, 1); }
+  }
+});
+planks.wrapS = planks.wrapT = THREE.RepeatWrapping; planks.repeat.set(7, 7);
+const HW = 1500, HD = 1500, FLOOR = -340, TOP = 620;
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(HW * 2, HD * 2), new THREE.MeshStandardMaterial({map: planks, roughness: .55}));
+floor.rotation.x = -Math.PI / 2; floor.position.set(0, FLOOR, NEAR / 2); floor.receiveShadow = true; scene.add(floor);
+
+const plaster = new THREE.MeshStandardMaterial({map: texture(noise('#6d2f2a', .09, 9000), 6), roughness: 1});
+const walls = [];
+function wall(x, z, turn, width) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = turn; scene.add(g);
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(width, TOP - FLOOR), plaster);
+  face.position.y = (TOP + FLOOR) / 2; g.add(face);
+  flat(width, 330, 16, 0, 0, FLOOR + 165, 8, g, wood);
+  flat(width, 18, 26, 0, 0, FLOOR + 340, 13, g, wood);
+  walls.push(g); return g;
+}
+const back = wall(0, NEAR / 2 - HD, 0, HW * 2), front = wall(0, NEAR / 2 + HD, Math.PI, HW * 2);
+const left = wall(-HW, NEAR / 2, Math.PI / 2, HD * 2), right = wall(HW, NEAR / 2, -Math.PI / 2, HD * 2);
+function picture(parent, x, y, w, h, draw) {
+  flat(w + 30, h + 30, 14, 0, x, y, 10, parent, brass);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({map: canvasTex(w, h, draw)}));
+  m.position.set(x, y, 18); parent.add(m);
+}
+const sign = text => g => {
+  g.fillStyle = '#101418'; g.fillRect(0, 0, 640, 180);
+  g.fillStyle = '#ffd873'; g.shadowColor = '#ff9d00'; g.shadowBlur = 24; g.font = 'bold 92px Georgia'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, 320, 96);
+};
+picture(left, 0, 300, 640, 180, sign('BILYARD'));
+picture(right, 0, 300, 640, 180, sign(tableNo + '-STOL'));
+for (const w of [back, front]) {
+  // tayoqlar javoni
+  flat(420, 24, 40, 0, 0, 200, 34, w, wood); flat(420, 30, 56, 0, 0, -130, 40, w, wood);
+  for (let i = 0; i < 8; i++) {
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(3, 7, 400, 10), new THREE.MeshStandardMaterial({color: i % 2 ? '#dcae6c' : '#b9803f', roughness: .4}));
+    stick.position.set(-168 + i * 48, 70, 44); w.add(stick);
+  }
+  for (const x of [-800, 800]) {  // devor chiroqlari
+    flat(60, 110, 30, '#ffdf9e', x, 270, 24, w, new THREE.MeshBasicMaterial({color: '#ffdf9e'}));
+    flat(90, 16, 46, 0, x, 332, 28, w, brass);
+  }
+}
+
+// stol ustidagi chiroqlar
+const lamps = new THREE.Group(); scene.add(lamps);
+const shade = new THREE.MeshStandardMaterial({color: '#14532f', roughness: .35, metalness: .4, side: THREE.DoubleSide});
+for (const z of [0, NEAR]) {
+  flat(620, 12, 12, 0, 0, 420, z, lamps, brass);
+  for (const x of [-240, 0, 240]) {
+    const cone = new THREE.Mesh(new THREE.CylinderGeometry(24, 75, 60, 32, 1, true), shade);
+    cone.position.set(x, 385, z); lamps.add(cone);
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(20, 16, 12), new THREE.MeshBasicMaterial({color: '#fff3cc'}));
+    bulb.position.set(x, 370, z); lamps.add(bulb);
+  }
+  for (const x of [-300, 300]) flat(4, TOP - 420, 4, 0, x, (TOP + 420) / 2, z, lamps, black);
+}
+const nearLight = new THREE.PointLight('#ffe7b8', 2.4, 1400, 0);
+nearLight.position.set(0, 360, NEAR); scene.add(nearLight);
+
+/* ---------- tayoq va nishon chizig'i ---------- */
+const cue = new THREE.Group();
+for (const [from, to, r0, r1, color] of [[0, 5, 3, 3, '#3d86c6'], [5, 12, 3, 3.1, '#f4f1e8'], [12, 250, 3.1, 5, '#dcae6c'], [250, 390, 5, 6.5, '#2c150b']]) {
+  const geo = new THREE.CylinderGeometry(r0, r1, to - from, 20);
+  geo.rotateZ(-Math.PI / 2); geo.translate(-(from + to) / 2, 0, 0);
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color, roughness: .35}));
+  m.castShadow = true; cue.add(m);
+}
+cue.rotation.order = 'YZX';
+scene.add(cue);
+function placeCue(c, a, gap) {
+  const tilt = .11, back = R + gap;
+  cue.position.set(c[0] - W/2 - Math.cos(a) * back, R + Math.sin(tilt) * back + 2, c[1] - H/2 - Math.sin(a) * back);
+  cue.rotation.set(0, -a, -tilt);
+  cue.visible = true;
+}
+const guideMat = new THREE.LineBasicMaterial({color: '#ffffff', transparent: true, opacity: .75});
+const guide = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(18), 3)), guideMat);
+guide.frustumCulled = false;
+const ghost = new THREE.Mesh(new THREE.RingGeometry(R - 1.2, R, 32), new THREE.MeshBasicMaterial({color: '#fff', side: THREE.DoubleSide}));
+ghost.rotation.x = -Math.PI / 2;
+scene.add(guide, ghost);
+
+function predict(c, a) {
+  const dx = Math.cos(a), dy = Math.sin(a);
+  let t = 2000, hit = null;
+  if (dx > 1e-6) t = Math.min(t, (W - R - c[0]) / dx); if (dx < -1e-6) t = Math.min(t, (R - c[0]) / dx);
+  if (dy > 1e-6) t = Math.min(t, (H - R - c[1]) / dy); if (dy < -1e-6) t = Math.min(t, (R - c[1]) / dy);
+  shown.forEach((p, i) => {
+    if (!i || !p) return;
+    const ox = p[0] - c[0], oy = p[1] - c[1], along = ox*dx + oy*dy, off = ox*ox + oy*oy - along*along;
+    if (along > 0 && off < 4*R*R) { const d = along - Math.sqrt(4*R*R - off); if (d < t) { t = d; hit = [i, p]; } }
+  });
+  return {x: c[0] + dx*t, y: c[1] + dy*t, hit};
+}
+function drawAim(c, a, pull) {
+  const p = predict(c, a), pts = [c, [p.x, p.y]];
+  if (p.hit) {
+    const [, b] = p.hit, nx = (b[0] - p.x) / (2*R), ny = (b[1] - p.y) / (2*R), dot = Math.cos(a)*nx + Math.sin(a)*ny;
+    pts.push(b, [b[0] + nx*60, b[1] + ny*60], [p.x, p.y], [p.x + (Math.cos(a) - dot*nx)*60, p.y + (Math.sin(a) - dot*ny)*60]);
+  }
+  const at = guide.geometry.attributes.position;
+  pts.forEach((q, i) => at.setXYZ(i, q[0] - W/2, R, q[1] - H/2));
+  at.needsUpdate = true; guide.geometry.setDrawRange(0, pts.length);
+  ghost.position.copy(world([p.x, p.y], 1));
+  guide.visible = ghost.visible = true;
+  placeCue(c, a, 5 + pull * 90);
+}
+
+/* ---------- kamera ---------- */
+let topView = false, hallView = false, pitch = .42, aspect = 1;
+const look = V(0, 0, 0), wantPos = V(0, 800, 600), wantLook = V(0, 0, 0);
+camera.position.copy(wantPos);
+function resize() {
+  const box = $('stage').getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  renderer.setSize(box.width, box.height, false);
+  aspect = camera.aspect = box.width / box.height;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe($('stage'));
+function aimCamera(aiming, dt) {
+  const tan = Math.tan(camera.fov * Math.PI / 360), c = shown[0];
+  const portrait = aspect < 1;
+  const up = V(0, 1, 0);
+  if (hallView) {
+    const far = portrait ? 1.25 : 1;
+    wantPos.set(-1180 * far, 560 * far, NEAR / 2); wantLook.set(0, -120, NEAR / 2);
+  } else if (topView) {
+    const [across, along] = portrait ? [690, 1190] : [1190, 690];
+    const dist = Math.max(across / 2 / tan / aspect, along / 2 / tan);
+    wantPos.set(0, dist, 0); wantLook.set(0, 0, 0);
+    up.set(portrait ? 1 : 0, 0, portrait ? 0 : -1);
+  } else if (aiming !== null && c) {
+    const back = portrait ? 430 : 330, dir = V(Math.cos(aiming), 0, Math.sin(aiming)), from = world(c);
+    wantPos.copy(from).addScaledVector(dir, -back * Math.cos(pitch)); wantPos.y = R + back * Math.sin(pitch) + 20;
+    wantLook.copy(from).addScaledVector(dir, 170); wantLook.y = 0;
+  } else {
+    // zarba paytida butun stol ko'rinadi
+    const dist = Math.max(1190 / 2 / tan / aspect, 560 / tan) * (portrait ? .93 : 1);
+    const dir = portrait ? V(-.62, .78, 0) : V(0, .78, .62);
+    wantPos.copy(dir).multiplyScalar(dist); wantLook.set(0, -20, 0);
+  }
+  const k = 1 - Math.exp(-dt * 6);
+  camera.fov += ((hallView && portrait ? 72 : 48) - camera.fov) * k; camera.updateProjectionMatrix();
+  camera.position.lerp(wantPos, k); look.lerp(wantLook, k);
+  camera.up.lerp(up, k).normalize();
+  camera.lookAt(look);
+  // ko'rishga xalaqit bermasin: tepadan qaraganda chiroq va orqadagi devor yashiriladi
+  lamps.visible = hallView || camera.position.y < 340;
+  for (const w of walls) w.visible = V(0, 0, 1).applyQuaternion(w.quaternion).dot(V(0, 0, 0).subVectors(camera.position, w.position)) > 0;
+}
+
+let strike = null, prev = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - prev) / 1000); prev = now;
+  if (!state) return;
+  if (!anim && !strike && queue.length) {
+    const d = queue.shift(), a = d.frames[0][0], b = d.frames[Math.min(3, d.frames.length - 1)][0] || a;
+    strike = {d, start: now, from: a, angle: Math.atan2(b[1] - a[1], b[0] - a[0]), pull: remoteAim?.power ?? d.events[0][2]};
+    anim = {...d, start: Infinity, last: 0, ev: 0}; remoteAim = null; ui();
+  }
+  if (strike && now - strike.start > 220) { anim.start = now; strike = null; }
+  if (anim && !strike) {
+    const t = (now - anim.start) / 1000, end = Math.min(anim.frames.length - 1, Math.floor(t * 60));
+    for (let f = anim.last; f <= end; f++) {
+      const cur = anim.frames[f];
+      for (let n = 0; n < 16; n++) {
+        if (cur[n] && shown[n]) rotate(n, cur[n][0] - shown[n][0], cur[n][1] - shown[n][1]);
+        shown[n] = cur[n];
+      }
+    }
+    anim.last = end + 1;
+    while (anim.ev < anim.events.length && anim.events[anim.ev][0] <= t) { const [, k, v] = anim.events[anim.ev++]; sound(k, v); }
+    if (end >= anim.frames.length - 1) { score = anim.score; const s = anim.state; anim = null; apply(s); ui(); }
+  }
+  if (!anim && cuePos) shown[0] = cuePos;
+  else if (!anim && state.inHand && state.turn !== seat && remoteAim?.cue) shown[0] = remoteAim.cue;
+  for (let n = 0; n < 16; n++) {
+    const p = shown[n];
+    balls[n].visible = !!p;
+    if (p) balls[n].position.copy(world(p));
+  }
+  cue.visible = guide.visible = ghost.visible = false;
+  let aiming = null;
+  if (strike) placeCue(strike.from, strike.angle, Math.max(1, (5 + strike.pull * 90) * (1 - ((now - strike.start) / 220) ** 2)));
+  else if (!anim && state.winner === null && shown[0]) {
+    if (state.turn === seat) drawAim(shown[0], aiming = angle, power);
+    else if (remoteAim) drawAim(shown[0], aiming = remoteAim.angle, remoteAim.power);
+    else aiming = angle;
+  }
+  aimCamera(strike ? strike.angle : aiming, dt);
+  renderer.render(scene, camera);
+}
+
+let lastAim = 0, aimTimer;
+function sendAim() {
+  clearTimeout(aimTimer);
+  const go = () => { lastAim = Date.now(); send({type: 'aim', angle, power, cue: cuePos}); };
+  Date.now() - lastAim > 60 ? go() : aimTimer = setTimeout(go, 60);
+}
+let drag = null;
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(V(0, 1, 0), -R);
+function toTable(e) {
+  const r = cv.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2), camera);
+  const hit = ray.ray.intersectPlane(plane, V(0, 0, 0));
+  return hit && [hit.x + W/2, hit.z + H/2];
+}
+function onCueBall(e) {
+  const r = cv.getBoundingClientRect(), p = world(shown[0]).project(camera);
+  return Math.hypot((p.x + 1) / 2 * r.width + r.left - e.clientX, (1 - p.y) / 2 * r.height + r.top - e.clientY) < 34;
+}
+const aimAt = p => { if (p) angle = Math.atan2(p[1] - shown[0][1], p[0] - shown[0][0]); };
+cv.onpointerdown = e => {
+  const mine = myTurn();
+  if (hallView) return;
+  cv.setPointerCapture(e.pointerId);
+  drag = {kind: mine && state.inHand && onCueBall(e) ? 'cue' : 'aim', x: e.clientX, y: e.clientY};
+  if (drag.kind === 'aim' && mine && topView) { aimAt(toTable(e)); sendAim(); }
+};
+cv.onpointermove = e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (!topView && drag.kind === 'aim') pitch = Math.max(.14, Math.min(1.25, pitch + dy * .005));
+  if (!myTurn()) return;
+  if (drag.kind === 'cue') {
+    const p = toTable(e); if (!p) return;
+    const x = Math.max(R, Math.min(W - R, p[0])), y = Math.max(R, Math.min(H - R, p[1]));
+    if (shown.every((b, i) => !i || !b || Math.hypot(x-b[0], y-b[1]) >= 2*R)) cuePos = [x, y];
+  } else if (topView) aimAt(toTable(e));
+  else angle += dx * .0035;
+  sendAim();
+};
+cv.onpointerup = cv.onpointercancel = () => drag = null;
+const VIEWS = ['🎥 Tepadan', '🏠 Zal', '🎯 Tayoq'];  // tugmada keyingi ko'rinish
+let view = 0;
+$('view').onclick = () => { view = (view + 1) % 3; topView = view === 1; hallView = view === 2; $('view').textContent = VIEWS[view]; };
+for (const [id, d] of [['fineL', -1], ['fineR', 1]]) $(id).onclick = () => { if (myTurn()) { angle += d * .004; sendAim(); } };
+
+const pw = $('power');
+let pulling = false;
+function setPower(v) { power = v; $('fill').style.width = v * 100 + '%'; sendAim(); }
+const pwValue = e => { const r = pw.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left - 12) / (r.width - 24))); };
+pw.onpointerdown = e => { if (!myTurn()) return; pulling = true; pw.setPointerCapture(e.pointerId); setPower(pwValue(e)); };
+pw.onpointermove = e => { if (pulling) setPower(pwValue(e)); };
+pw.onpointerup = e => {
+  if (!pulling) return; pulling = false;
+  if (power > .03 && myTurn()) send({type: 'shoot', angle, power, sx: spin[0], sy: spin[1], cue: cuePos});
+  setPower(0);
+};
+pw.onpointercancel = () => { pulling = false; setPower(0); };
+
+const sp = $('spin'), sg = sp.getContext('2d');
+function drawSpin() {
+  sg.clearRect(0, 0, 96, 96);
+  sg.fillStyle = '#f4f1e8'; sg.beginPath(); sg.arc(48, 48, 46, 0, 7); sg.fill();
+  sg.fillStyle = '#d4251f'; sg.beginPath(); sg.arc(48 + spin[0]*32, 48 - spin[1]*32, 9, 0, 7); sg.fill();
+}
+function setSpin(e) {
+  const r = sp.getBoundingClientRect();
+  let x = ((e.clientX - r.left) / r.width - .5) * 3, y = -((e.clientY - r.top) / r.height - .5) * 3;
+  const d = Math.hypot(x, y); if (d > 1) { x /= d; y /= d; }
+  spin = [x, y]; drawSpin();
+}
+sp.onpointerdown = e => { sp.setPointerCapture(e.pointerId); setSpin(e); };
+sp.onpointermove = e => { if (e.buttons) setSpin(e); };
+drawSpin();
+
+/* ---------- tovush va ovozli suhbat ---------- */
+let ac;
+const audio = () => ac || (ac = new (window.AudioContext || window.webkitAudioContext)());
+addEventListener('pointerdown', () => { audio().resume(); if ($('remote').srcObject) $('remote').play().catch(() => {}); });
+function sound(kind, v) {
+  if (!ac || ac.state !== 'running') return;
+  const [freq, len] = {cue: [900, .07], ball: [2600, .045], rail: [220, .1], pocket: [120, .25]}[kind];
+  const n = Math.floor(ac.sampleRate * len), buf = ac.createBuffer(1, n, ac.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.sin(2*Math.PI*freq*i/ac.sampleRate) * .7 + (Math.random() - .5) * .5) * Math.exp(-6*i/n);
+  const src = ac.createBufferSource(), gain = ac.createGain();
+  src.buffer = buf; gain.gain.value = Math.min(1, .15 + v); src.connect(gain).connect(ac.destination); src.start();
+}
+
+// Avval to'g'ridan-to'g'ri (WebRTC). Ulanmasa ovoz server orqali o'tadi.
+let pc, mic = null, capture, iceQueue = [];
+const sender = () => pc?.getTransceivers()[0]?.sender;
+function newPc() {
+  stopRtc();
+  pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}]});
+  pc.onicecandidate = e => e.candidate && send({type: 'rtc', ice: e.candidate});
+  pc.ontrack = e => { $('remote').srcObject = e.streams[0] || new MediaStream([e.track]); $('remote').play().catch(() => {}); };
+  return pc;
+}
+function stopRtc() { pc?.close(); pc = null; iceQueue = []; }
+async function startRtc() {
+  if (seat !== 0 || !window.RTCPeerConnection) return;
+  const p = newPc();
+  const tr = p.addTransceiver('audio', {direction: 'sendrecv'});
+  if (mic) await tr.sender.replaceTrack(mic.getAudioTracks()[0]);
+  await p.setLocalDescription(await p.createOffer());
+  send({type: 'rtc', sdp: p.localDescription});
+}
+async function onRtc(d) {
+  if (!window.RTCPeerConnection) return;
+  try {
+    if (d.ready) return startRtc();
+    if (d.sdp?.type === 'offer') {
+      const p = newPc();
+      await p.setRemoteDescription(d.sdp);
+      const tr = p.getTransceivers()[0];
+      tr.direction = 'sendrecv';
+      if (mic) await tr.sender.replaceTrack(mic.getAudioTracks()[0]);
+      await p.setLocalDescription(await p.createAnswer());
+      send({type: 'rtc', sdp: p.localDescription});
+    } else if (d.sdp) await pc?.setRemoteDescription(d.sdp);
+    else if (d.ice) { if (pc?.remoteDescription) await pc.addIceCandidate(d.ice); else iceQueue.push(d.ice); return; }
+    if (pc?.remoteDescription) while (iceQueue.length) await pc.addIceCandidate(iceQueue.shift());
+  } catch (e) { console.warn(e); }
+}
+let playAt = 0;
+function playChunk(data) {
+  if (!ac || ac.state !== 'running') return;
+  const pcm = new Int16Array(data), buf = ac.createBuffer(1, pcm.length, 16000), d = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) d[i] = pcm[i] / 32768;
+  const src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
+  if (playAt < ac.currentTime || playAt > ac.currentTime + .6) playAt = ac.currentTime + .08;
+  src.start(playAt); playAt += buf.duration;
+}
+function startCapture() {
+  const src = audio().createMediaStreamSource(mic), node = ac.createScriptProcessor(4096, 1, 1), ratio = ac.sampleRate / 16000;
+  node.onaudioprocess = e => {
+    if (pc?.connectionState === 'connected' || !players[1 - seat]?.online || ws.readyState !== 1) return;
+    const input = e.inputBuffer.getChannelData(0), out = new Int16Array(Math.floor(input.length / ratio));
+    for (let i = 0; i < out.length; i++) out[i] = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)])) * 32767;
+    ws.send(out.buffer);
+  };
+  src.connect(node); node.connect(ac.destination);
+  capture = [src, node];
+}
+$('mic').onclick = async () => {
+  if (mic) {
+    mic.getTracks().forEach(t => t.stop()); mic = null;
+    capture?.forEach(n => n.disconnect()); await sender()?.replaceTrack(null);
+  } else {
+    try { mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}}); }
+    catch { $('msg').textContent = "Mikrofonga ruxsat berilmadi. Havolani brauzerda ochib ko'ring."; return; }
+    await audio().resume();
+    startCapture();
+    await sender()?.replaceTrack(mic.getAudioTracks()[0]);
+  }
+  $('mic').textContent = mic ? '🎤 Mikrofon yoniq' : '🎤 Gaplashish';
+  $('mic').classList.toggle('on', !!mic);
+};
+
+requestAnimationFrame(frame);
+connect();
+</script>
+</body>
+</html>
